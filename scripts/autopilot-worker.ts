@@ -241,7 +241,9 @@ async function threadFor(request: JobRequest, dir: string): Promise<string> {
 const PROD_ONCE = `Prod: pull the task once with the skill's pull-task.sh (it writes under $PROD_PULLS_DIR, which is this job's
 folder) and read those files afterwards. Check that folder first: an earlier step may have pulled it already. Save
 the output of any ad-hoc prod query there and reuse it instead of running it again. Prod connections are shared and
-queued, so keep queries few.`;
+queued, so keep queries few. Use the skill's scripts as they are: never set PROD_DB_SLOT_HELD, call lockf on the
+slot files, or hold more than one slot (evals.sh repro needs one). If a query fails, read the error before retrying,
+and never retry in a loop more than 3 times. Don't name shell variables HOME, PATH or USER.`;
 
 const SHIP_RULES = (live: boolean) =>
   live
