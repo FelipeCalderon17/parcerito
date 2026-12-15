@@ -443,14 +443,37 @@ export class Autopilot {
     const job = this.jobs.list().find((j) => [j.approvalTs, j.noticeTs, j.requestTs].includes(threadTs));
     if (!job) return false;
     const say = (message: string) => this.tellFelipe(message, threadTs);
+    await this.handleReply(job, text, say);
+    return true;
+  }
+
+  /**
+   * A button on the board: the same words as a DM reply (ok, skip, stop, retry, live, or edited questions). Felipe's
+   * DM thread for the job gets the request and the answers too, so Slack keeps the record. Returns the answers.
+   */
+  async act(key: string, text: string): Promise<string[] | undefined> {
+    const job = this.jobs.get(key);
+    if (!job) return undefined;
+    const threadTs = job.approvalTs ?? job.noticeTs ?? job.requestTs;
+    const said: string[] = [];
+    const word = text.trim().length <= 20 && !text.includes("\n");
+    await this.tellFelipe(word ? `🖱️ From the board: \`${text.trim()}\`` : "🖱️ From the board: edited questions", threadTs);
+    await this.handleReply(job, text, async (message) => {
+      said.push(message);
+      return this.tellFelipe(message, threadTs);
+    });
+    return said;
+  }
+
+  private async handleReply(job: PromptJob, text: string, say: (message: string) => Promise<unknown>): Promise<void> {
     const answer = text.trim();
     if (RETRY_WORDS.test(answer)) {
       await this.retry(job, say);
-      return true;
+      return;
     }
     if (LIVE_WORDS.test(answer)) {
       await this.goLive(job, say);
-      return true;
+      return;
     }
     if (job.state !== "awaiting_approval") {
       if (STOP_WORDS.test(answer) && FIXABLE_LATER.includes(job.state)) {
@@ -476,7 +499,7 @@ export class Autopilot {
       } else {
         await say(`It's at *${job.state.replaceAll("_", " ")}* now. Here I understand \`retry\` (after a failure) and \`stop\`.`);
       }
-      return true;
+      return;
     }
     if (STOP_WORDS.test(answer)) {
       job.state = "stopped";
@@ -497,7 +520,6 @@ export class Autopilot {
           : `Posted ✅ <${job.permalink}|in the thread>. I'll ping them if there's no answer in a day.`,
       );
     }
-    return true;
   }
 
   /** Runs the failed or stopped step again. */

@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
 import http from "node:http";
 import type { JobState, JobStore, PromptJob } from "./jobs.js";
 
@@ -66,7 +67,7 @@ function card(job: PromptJob, names: Map<string, string>, now: number): string {
   ].filter(Boolean);
   const last = job.log.at(-1);
   const note = job.state === "failed" && job.error ? job.error : last?.event;
-  return `<article class="card tone-${state.tone}" data-tone="${state.tone}" data-mode="${job.mode}">
+  return `<article class="card tone-${state.tone}" data-tone="${state.tone}" data-mode="${job.mode}" data-key="${esc(job.key)}" tabindex="0" aria-label="Open ${esc(job.title)}">
   <div class="meta">${job.ehr ? `<span class="ehr">${esc(job.ehr)}</span>` : ""}<span>#${esc(job.channelName)}</span>${
     job.mode === "dry-run" ? `<span class="dry" title="Nothing posted to the channel or Linear">dry run</span>` : ""
   }</div>
@@ -77,6 +78,58 @@ function card(job: PromptJob, names: Map<string, string>, now: number): string {
   <nav>${links.join("")}</nav>
 </article>`;
 }
+
+/** What the card's panel shows: the questions, the answers, the fix, the recent history. */
+export interface JobDetail {
+  key: string;
+  title: string;
+  permalink: string;
+  channelName: string;
+  state: JobState;
+  stateLabel: string;
+  tone: Tone;
+  mode: PromptJob["mode"];
+  summary?: string;
+  questions?: string;
+  questionsPosted: boolean;
+  answers: { who: string; text: string }[];
+  fix?: { summary: string; evidence: string };
+  error?: string;
+  log: { at: string; event: string }[];
+}
+
+export function jobDetail(job: PromptJob, names: Map<string, string>): JobDetail {
+  return {
+    key: job.key,
+    title: job.title,
+    permalink: job.permalink,
+    channelName: job.channelName,
+    state: job.state,
+    stateLabel: STATES[job.state].label,
+    tone: STATES[job.state].tone,
+    mode: job.mode,
+    summary: job.understanding?.summary,
+    questions: job.questionsText,
+    questionsPosted: Boolean(job.questionsTs),
+    answers: (job.answers ?? []).map((a) => ({ who: names.get(a.user) ?? "reporter", text: a.text })),
+    fix: job.fix ? { summary: job.fix.summary, evidence: job.fix.evidence } : undefined,
+    error: job.error,
+    log: job.log.slice(-8).reverse(),
+  };
+}
+
+/** Every Slack user id the board shows a name for: reporters, people tagged in the questions, people who answered. */
+export function mentionedUsers(jobs: PromptJob[]): string[] {
+  const ids = jobs.flatMap((j) => [
+    ...(j.reporterId ? [j.reporterId] : []),
+    ...[...(j.questionsText ?? "").matchAll(/<@([A-Z0-9]+)>/g)].map((m) => m[1]!),
+    ...(j.answers ?? []).map((a) => a.user),
+  ]);
+  return [...new Set(ids)];
+}
+
+/** JSON that is safe inside a <script> element. */
+const scriptJson = (value: unknown) => JSON.stringify(value).replace(/</g, "\\u003c");
 
 /** The whole board as one HTML page. Pure, so it's testable: jobs and reporter names in, HTML out. */
 export function renderBoard(jobs: PromptJob[], names: Map<string, string>, now = Date.now()): string {
@@ -143,6 +196,7 @@ transition:transform .15s,box-shadow .15s;animation:in .35s ease both}
 .meta{display:flex;flex-wrap:wrap;gap:6px;align-items:center;font:11px "JetBrains Mono",monospace;color:var(--mute)}
 .ehr{text-transform:uppercase;letter-spacing:.06em;color:var(--lime-ink);font-weight:500}
 .dry{border:1px dashed var(--mute);border-radius:4px;padding:0 5px}
+.meta a{color:var(--lime-ink);text-decoration:none}.meta a:hover{text-decoration:underline}
 .card h3{margin:6px 0 4px;font:600 14.5px/1.3 "Schibsted Grotesk",sans-serif}
 .card h3 a{color:inherit;text-decoration:none}.card h3 a:hover{text-decoration:underline;text-decoration-color:var(--lime)}
 .who{color:var(--mute);font-size:12px}
@@ -156,6 +210,28 @@ color:var(--ink);text-decoration:none}
 .card nav a:hover{background:var(--lime);color:#1c1e15}
 .score.s5{background:color-mix(in srgb,var(--good) 20%,transparent)}
 .hidden{display:none}
+.card[data-key]{cursor:pointer}.card:focus-visible{outline:2px solid var(--lime);outline-offset:2px}
+dialog{width:min(720px,calc(100vw - 32px));max-height:calc(100vh - 48px);border:1px solid var(--line);border-radius:14px;padding:0;
+background:var(--panel);color:var(--ink);box-shadow:0 30px 80px -30px rgba(0,0,0,.45)}
+dialog::backdrop{background:color-mix(in srgb,var(--ink) 35%,transparent);backdrop-filter:blur(2px)}
+dialog[open]{animation:in .2s ease both}
+.p-head{position:sticky;top:0;background:var(--panel);padding:18px 22px 12px;border-bottom:1px solid var(--line);z-index:1}
+.p-head h2{margin:4px 0 6px;font:400 28px/1.15 "Instrument Serif",serif}
+.p-close{position:absolute;right:14px;top:12px;border:0;background:none;color:var(--mute);font-size:22px;cursor:pointer}
+.p-body{padding:4px 22px 22px}
+.p-body h4{margin:18px 0 6px;font:500 11px "JetBrains Mono",monospace;text-transform:uppercase;letter-spacing:.07em;color:var(--mute)}
+.p-text{white-space:pre-wrap;overflow-wrap:anywhere;margin:0;font-size:13.5px}
+.p-q{background:color-mix(in srgb,var(--lime) 9%,var(--panel));border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+textarea.p-q{width:100%;min-height:260px;font:13px/1.5 "Schibsted Grotesk",sans-serif;color:var(--ink);resize:vertical}
+.p-actions{position:sticky;bottom:0;display:flex;flex-wrap:wrap;gap:8px;padding:14px 22px;border-top:1px solid var(--line);background:var(--panel)}
+.btn{font:500 13px "Schibsted Grotesk",sans-serif;border:1px solid var(--line);background:var(--panel);color:var(--ink);border-radius:8px;padding:8px 14px;cursor:pointer}
+.btn.primary{background:var(--lime);border-color:var(--lime);color:#1c1e15}
+.btn.danger{color:var(--you)}
+.btn:disabled{opacity:.5;cursor:wait}
+.p-msg{flex-basis:100%;font-size:12.5px;color:var(--mute)}
+.p-warn{margin-top:10px;font-size:12.5px;color:var(--them)}
+.p-log{list-style:none;margin:0;padding:0;font:12px "JetBrains Mono",monospace;color:var(--mute)}
+.p-log li{padding:2px 0}
 footer{padding:0 28px 28px;color:var(--mute);font:11px "JetBrains Mono",monospace}
 @keyframes in{from{opacity:0;transform:translateY(4px)}}
 @keyframes pulse{50%{opacity:.25}}
@@ -176,6 +252,9 @@ footer{padding:0 28px 28px;color:var(--mute);font:11px "JetBrains Mono",monospac
   <button data-f="all">All</button><button data-f="you">Needs me</button><button data-f="live">Live only</button>
 </div>
 <main class="board">${columns}</main>
+<dialog id="panel" aria-labelledby="p-title"></dialog>
+<script id="jobs" type="application/json">${scriptJson(visible.map((j) => jobDetail(j, names)))}</script>
+<script id="people" type="application/json">${scriptJson(Object.fromEntries(names))}</script>
 <footer>Updated ${new Date(now).toLocaleString("en-US", { timeZone: "America/Bogota", dateStyle: "medium", timeStyle: "short" })} · refreshes every minute</footer>
 <script>
 const apply=f=>{document.querySelectorAll(".filters button").forEach(b=>b.setAttribute("aria-pressed",b.dataset.f===f));
@@ -183,13 +262,48 @@ document.querySelectorAll(".card").forEach(c=>c.classList.toggle("hidden",f==="y
 document.querySelectorAll(".col").forEach(col=>col.querySelector(".n").textContent=col.querySelectorAll(".card:not(.hidden)").length);};
 document.querySelectorAll(".filters button").forEach(b=>b.onclick=()=>{location.hash=b.dataset.f;apply(b.dataset.f)});
 apply(location.hash.slice(1)||"all");
-setTimeout(()=>location.reload(),60000);
+${CLIENT_JS}
 </script>
 </body>
 </html>`;
 }
 
+/** The board's browser script. Read from src/ (shipped in the image) so it stays plain JS outside the template. */
+const CLIENT_JS = fs.readFileSync(new URL("../../src/autopilot/board-client.js", import.meta.url), "utf8");
+
 const COOKIE = "parcerito_board";
+const MAX_BODY = 32_000;
+
+const json = (res: http.ServerResponse, status: number, body: unknown) =>
+  void res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" }).end(JSON.stringify(body));
+
+/**
+ * POST /act {key, text}. Besides the cookie, it needs the X-Board header: a cross-site form can't send it, and a
+ * cross-site fetch that tries is stopped by the CORS preflight.
+ */
+async function handleAct(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  act: (key: string, text: string) => Promise<string[] | undefined>,
+): Promise<void> {
+  if (req.method !== "POST" || req.headers["x-board"] !== "1") return json(res, 400, { error: "bad request" });
+  let raw = "";
+  for await (const chunk of req) {
+    raw += chunk;
+    if (raw.length > MAX_BODY) return json(res, 413, { error: "too long" });
+  }
+  const body = (() => {
+    try {
+      return JSON.parse(raw) as { key?: unknown; text?: unknown };
+    } catch {
+      return {};
+    }
+  })();
+  if (typeof body.key !== "string" || typeof body.text !== "string" || !body.text.trim()) return json(res, 400, { error: "key and text are required" });
+  const said = await act(body.key, body.text);
+  if (!said) return json(res, 404, { error: "no such job" });
+  json(res, 200, { said });
+}
 
 function sameSecret(a: string, b: string): boolean {
   const x = crypto.createHash("sha256").update(a).digest();
@@ -206,12 +320,14 @@ export function startDashboard(opts: {
   token: string;
   jobs: JobStore;
   reporterNames: (ids: string[]) => Promise<Map<string, string>>;
+  /** Runs a board button (ok, skip, stop, retry, live, or edited questions); returns what parcerito answered. */
+  act: (key: string, text: string) => Promise<string[] | undefined>;
 }): http.Server {
   const server = http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url ?? "/", "http://board");
       if (url.pathname === "/healthz") return void res.writeHead(200).end("ok");
-      if (url.pathname !== "/") return void res.writeHead(404).end();
+      if (url.pathname !== "/" && url.pathname !== "/act") return void res.writeHead(404).end();
       const key = url.searchParams.get("key");
       if (key && sameSecret(key, opts.token)) {
         res.writeHead(303, {
@@ -227,8 +343,9 @@ export function startDashboard(opts: {
       if (!cookie || !sameSecret(decodeURIComponent(cookie), opts.token)) {
         return void res.writeHead(401, { "Content-Type": "text/plain" }).end("Open the link with ?key=… once.");
       }
+      if (url.pathname === "/act") return void (await handleAct(req, res, opts.act));
       const jobs = opts.jobs.list();
-      const names = await opts.reporterNames([...new Set(jobs.flatMap((j) => (j.reporterId ? [j.reporterId] : [])))]);
+      const names = await opts.reporterNames(mentionedUsers(jobs));
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Robots-Tag": "noindex" });
       res.end(renderBoard(jobs, names));
     } catch (error) {

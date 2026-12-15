@@ -360,6 +360,7 @@ if (config.DASHBOARD_TOKEN) {
     port: config.PORT,
     token: config.DASHBOARD_TOKEN,
     jobs: autopilot.jobs,
+    act: (key, text) => autopilot.act(key, text),
     reporterNames: async (ids) => {
       for (const id of ids.filter((id) => !names.has(id))) {
         const info = await app.client.users.info({ user: id }).catch(() => null);

@@ -1,0 +1,59 @@
+// Browser script for the autopilot board (dashboard.ts inlines it): the job panel and its buttons.
+// Plain JS, no build step; the server reads this file as text.
+const JOBS=JSON.parse(document.getElementById("jobs").textContent);
+const PEOPLE=JSON.parse(document.getElementById("people").textContent);
+const panel=document.getElementById("panel");
+const h=t=>String(t??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c]);
+const named=t=>String(t??"").replace(/<@([A-Z0-9]+)>/g,(_,id)=>"@"+(PEOPLE[id]||id));
+const unnamed=t=>Object.entries(PEOPLE).sort((a,b)=>b[1].length-a[1].length).reduce((x,[id,n])=>x.split("@"+n).join("<@"+id+">"),t);
+const slack=t=>String(t).replace(/<([^|>]+)\|([^>]+)>/g,"$2").replace(/\*([^*]+)\*/g,"$1");
+let refresh=setTimeout(()=>location.reload(),60000);
+function open(key){
+  const j=JOBS.find(x=>x.key===key); if(!j) return;
+  clearTimeout(refresh);
+  const ask=j.state==="awaiting_approval", dry=j.mode==="dry-run";
+  const acts=[];
+  if(dry) acts.push(["live","Go live","primary"]);
+  if(ask&&!dry){acts.push(["ok","Post questions","primary"],["edit","Post my edit",""],["skip","Skip questions, start fix",""]);}
+  if(ask&&dry) acts.push(["ok","Preview (dry run)",""],["skip","Skip questions",""]);
+  if(["questions_previewed","questions_posted","answered"].includes(j.state)) acts.push(["skip","Start the fix now",""]);
+  if(["fix_blocked","fix_previewed","greptile_blocked","failed"].includes(j.state)) acts.push(["retry","Retry",dry?"":"primary"]);
+  if(!["closed","stopped","pr_closed","merged"].includes(j.state)) acts.push(["stop","Stop","danger"]);
+  panel.innerHTML=`<div class="p-head"><button class="p-close" aria-label="Close">×</button>
+<div class="meta"><span>#${h(j.channelName)}</span>${dry?'<span class="dry">dry run</span>':""}<a href="${h(j.permalink)}" target="_blank" rel="noopener">Thread ↗</a></div>
+<h2 id="p-title">${h(j.title)}</h2><div class="state tone-${j.tone}" style="color:var(--tone)"><i></i>${h(j.stateLabel)}</div></div>
+<div class="p-body">
+${j.questions?`<h4>${j.questionsPosted?"Questions posted":"Questions to approve"}</h4>${ask&&!dry?`<textarea class="p-q" id="q">${h(named(j.questions))}</textarea>`:`<p class="p-text p-q">${h(named(j.questions))}</p>`}`:""}
+${ask&&dry?'<p class="p-warn">This job is in dry run: posting only previews. Go live first to post in the thread.</p>':""}
+${j.answers.length?`<h4>Answers</h4>${j.answers.map(a=>`<p class="p-text"><b>${h(a.who)}:</b> ${h(named(a.text))}</p>`).join("")}`:""}
+${j.summary?`<h4>What I found</h4><p class="p-text">${h(j.summary)}</p>`:""}
+${j.fix?`<h4>Fix</h4><p class="p-text">${h(j.fix.summary)}</p><h4>Evidence</h4><p class="p-text">${h(j.fix.evidence)}</p>`:""}
+${j.error?`<h4>Error</h4><p class="p-text">${h(j.error)}</p>`:""}
+<h4>History</h4><ul class="p-log">${j.log.map(l=>`<li>${h(new Date(l.at).toLocaleString("en-US",{month:"short",day:"numeric",hour:"numeric",minute:"2-digit"}))} · ${h(l.event)}</li>`).join("")}</ul>
+</div>
+${acts.length?`<div class="p-actions">${acts.map(([a,l,c])=>`<button class="btn ${c}" data-a="${a}">${l}</button>`).join("")}<div class="p-msg" id="msg"></div></div>`:""}`;
+  panel.querySelector(".p-close").onclick=()=>panel.close();
+  panel.querySelectorAll("[data-a]").forEach(b=>b.onclick=()=>act(j,b.dataset.a));
+  panel.showModal();
+}
+async function act(j,a){
+  const q=document.getElementById("q");
+  const text=a==="edit"?unnamed(q.value):a;
+  if(a==="edit"&&text.trim()===j.questions.trim()) return act(j,"ok");
+  if(a==="stop"&&!confirm("Stop this job? Parcerito won't touch it again.")) return;
+  const msg=document.getElementById("msg");
+  panel.querySelectorAll(".btn").forEach(b=>b.disabled=true);
+  msg.textContent="Working…";
+  try{
+    const r=await fetch("/act",{method:"POST",headers:{"Content-Type":"application/json","X-Board":"1"},body:JSON.stringify({key:j.key,text})});
+    const body=await r.json().catch(()=>({}));
+    if(!r.ok) throw new Error(body.error||r.statusText);
+    msg.textContent=(body.said||[]).map(slack).join(" ")||"Done.";
+    setTimeout(()=>location.reload(),2500);
+  }catch(e){msg.textContent="Couldn't do it: "+e.message;panel.querySelectorAll(".btn").forEach(b=>b.disabled=false);}
+}
+panel.addEventListener("close",()=>{refresh=setTimeout(()=>location.reload(),60000)});
+document.querySelectorAll(".card[data-key]").forEach(c=>{
+  c.addEventListener("click",e=>{if(!e.target.closest("a")) open(c.dataset.key)});
+  c.addEventListener("keydown",e=>{if(e.key==="Enter") open(c.dataset.key)});
+});
