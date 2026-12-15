@@ -244,8 +244,10 @@ the output of any ad-hoc prod query there and reuse it instead of running it aga
 queued, so keep queries few. Use the skill's scripts as they are: never set PROD_DB_SLOT_HELD or PROD_DB_SLOTS_ALL,
 and never call lockf on the slot files yourself. evals.sh repro/check/suggest wait on their own until they hold all of
 the Mac's prod connections ("prod-slot: waiting for all 3…"): that wait is normal and can take 30 minutes or more while
-other sessions finish. Run them in the background, check their output every few minutes, and keep waiting. Never stop
-or report blocked just because prod is busy; you have up to 3 hours. If a query fails, read the error before retrying,
+other sessions finish. This run ends the moment you end your turn, so never end it to wait: start the command with
+its output going to a file, then wait in the foreground with Bash calls like
+\`until grep -qE '<a line the command prints when done>' <file>; do sleep 30; done\` (timeout 600000), repeating the call
+until it's done. Never stop or report "not finished" or blocked just because prod is busy; you have up to 3 hours. If a query fails, read the error before retrying,
 and never retry in a loop more than 3 times. Don't name shell variables HOME, PATH or USER.`;
 
 const SHIP_RULES = (live: boolean) =>
