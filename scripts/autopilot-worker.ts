@@ -36,7 +36,9 @@ const WORK_DIR = path.join(LIME_DIR, "UTILS/autopilot");
 const POLL_MS = 60_000;
 const STEP_TIMEOUT_MS = { understand: 60 * 60_000, fix: 3 * 60 * 60_000, greptile: 90 * 60_000 } as const;
 const once = process.argv.includes("--once");
-const CONCURRENCY = Math.max(1, Number(process.env.AUTOPILOT_WORKER_CONCURRENCY ?? 3));
+// One job at a time by default: felipe_readonly allows only 3 prod connections, shared with Felipe's own sessions.
+// Raise it (env) once the role's connection limit goes up.
+const CONCURRENCY = Math.max(1, Number(process.env.AUTOPILOT_WORKER_CONCURRENCY ?? 1));
 const run = promisify(execFile);
 
 const log = (line: string) => console.log(`${new Date().toISOString()} ${line}`);
@@ -111,7 +113,7 @@ async function pass(dm: string): Promise<void> {
     return;
   }
 
-  // Several at a time: each job has its own worktree, the prod tunnel is shared and evals check needs no database.
+  // Up to CONCURRENCY at a time (default 1, oldest first): each job has its own worktree and the prod tunnel is shared.
   for (const request of requests.slice(0, Math.max(0, CONCURRENCY - running.size))) {
     const work = runRequest(dm, request)
       .catch((error) => log(`${request.ts} couldn't report its result: ${error instanceof Error ? error.message : String(error)}`))
