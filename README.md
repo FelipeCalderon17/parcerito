@@ -245,8 +245,12 @@ message and the Linear move are DMed to you instead. The fix still opens a real 
 understand-issue is always read-only (the worker blocks git commit/push and gh pr for it). DM the bot
 `autopilot <slack message link>` to run it on one thread by hand, or `autopilot today` / `autopilot since 2026-12-14`
 to pick up every prompt issue reported in that window. `skip` (or `fix`) under a draft also works after `ok`: it
-starts the fix from a dry-run preview, or in live without waiting for the answers. The Mac worker runs one job at a time,
-oldest first (`AUTOPILOT_WORKER_CONCURRENCY`, default 1: the prod read-only role allows only 3 connections). Job state lives in `/data/prompt-jobs/`.
+starts the fix from a dry-run preview, or in live without waiting for the answers. The Mac worker runs up to 4 jobs at once,
+oldest first (`AUTOPILOT_WORKER_CONCURRENCY`). Only their prod queries queue: the read-only role allows 3 connections,
+and the skill's `prod-psql.sh` and `evals.sh repro` wait for one of the Mac's 3 slots (`prod-slot.sh`, `PROD_DB_SLOTS`).
+Each job pulls prod once into `~/Desktop/Lime/UTILS/autopilot/<job>/prod-pulls` and reuses it. When the job ends
+(live in prod, PR closed, stopped), a cleanup request deletes the job folder and the worktree's eval cases.
+Job state lives in `/data/prompt-jobs/`.
 
 The Mac worker runs under launchd (`~/Library/LaunchAgents/com.parcerito.autopilot-worker.plist`, log in
 `~/Library/Logs/parcerito-autopilot.log`); `npm run autopilot:worker -- --once` does a single pass.

@@ -87,10 +87,12 @@ export const JOB_EVENT = "parcerito_autopilot_job";
 export const RESULT_FILE = "autopilot-result.json";
 
 export type Step = "understand" | "fix" | "greptile";
+/** Worker requests: the job steps plus "cleanup", which deletes a finished job's local prod data and has no result. */
+export type WorkerStep = Step | "cleanup";
 
 export interface JobRequest {
   key: string;
-  step: Step;
+  step: WorkerStep;
   /** "dry-run" never commits, pushes or opens a PR (understand-issue always runs this way). Missing means dry-run. */
   mode?: "dry-run" | "live";
   channel: string;

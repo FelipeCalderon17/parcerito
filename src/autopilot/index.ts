@@ -294,6 +294,29 @@ export class Autopilot {
     this.jobs.save(job, `queued ${step}`);
   }
 
+  /**
+   * Once a job ends (live in prod, PR closed, stopped), the Mac deletes the prod data it pulled for it: the job
+   * folder and the worktree's eval cases. Fire and forget: nothing waits on its result.
+   */
+  private async queueCleanup(job: PromptJob): Promise<void> {
+    const request: JobRequest = {
+      key: job.key,
+      step: "cleanup",
+      channel: job.channel,
+      channelName: job.channelName,
+      rootTs: job.rootTs,
+      worktree: job.fix?.worktree,
+    };
+    await this.client.chat
+      .postMessage({
+        channel: await this.dm(),
+        text: `🧹 Queued for your Mac: delete the prod data pulled for ${this.ref(job)}`,
+        metadata: { event_type: JOB_EVENT, event_payload: request as unknown as Record<string, string> },
+        unfurl_links: false,
+      })
+      .catch((error) => console.error(`autopilot: couldn't queue cleanup for ${job.key}`, error));
+  }
+
   /** Starts the fix: everything the worker needs to know about the issue goes in the request's context. */
   private async queueFix(job: PromptJob, why: string): Promise<void> {
     job.state = "ready_to_fix";
@@ -369,6 +392,7 @@ export class Autopilot {
       if (STOP_WORDS.test(answer) && FIXABLE_LATER.includes(job.state)) {
         job.state = "stopped";
         this.jobs.save(job, "stopped by Felipe");
+        await this.queueCleanup(job);
         await say("Stopped 🛑 No fix for this one.");
       } else if (SKIP_WORDS.test(answer) && FIXABLE_LATER.includes(job.state)) {
         const answered = Boolean(job.answers?.length);
@@ -383,6 +407,7 @@ export class Autopilot {
       } else if (STOP_WORDS.test(answer)) {
         job.state = "stopped";
         this.jobs.save(job, "stopped by Felipe");
+        await this.queueCleanup(job);
         await say("Stopped 🛑 I won't touch this one again.");
       } else {
         await say(`It's at *${job.state.replaceAll("_", " ")}* now. Here I understand \`retry\` (after a failure) and \`stop\`.`);
@@ -392,6 +417,7 @@ export class Autopilot {
     if (STOP_WORDS.test(answer)) {
       job.state = "stopped";
       this.jobs.save(job, "stopped by Felipe");
+      await this.queueCleanup(job);
       await say("Stopped 🛑 I won't touch this thread again.");
     } else if (SKIP_WORDS.test(answer)) {
       job.questionsText = undefined;
@@ -575,6 +601,7 @@ export class Autopilot {
     } else if (data.state === "closed") {
       job.state = "pr_closed";
       this.jobs.save(job, "PR closed without merging");
+      await this.queueCleanup(job);
       await this.tellFelipe(`🚫 <${pr.url}|The PR> for ${this.ref(job)} was closed without merging. I'm leaving the thread and Linear as they are.`);
     }
   }
@@ -658,6 +685,7 @@ export class Autopilot {
     }
     job.state = "closed";
     this.jobs.save(job, "live in prod, reporter told, Linear Done");
+    await this.queueCleanup(job);
     await this.tellFelipe(
       [`🎉 <${job.pr?.url}|The fix> for ${this.ref(job)} is live in prod. ${this.dryRun ? "" : "Told the reporter and moved Linear to Done."}`, ...preview.map((l) => `• ${l}`)]
         .filter(Boolean)

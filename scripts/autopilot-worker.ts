@@ -23,6 +23,7 @@ import {
   JOB_EVENT,
   type JobRequest,
   type JobResult,
+  type Step,
   RESULT_FILE,
   UNDERSTANDING_SCHEMA,
   type Understanding,
@@ -36,9 +37,9 @@ const WORK_DIR = path.join(LIME_DIR, "UTILS/autopilot");
 const POLL_MS = 60_000;
 const STEP_TIMEOUT_MS = { understand: 60 * 60_000, fix: 3 * 60 * 60_000, greptile: 90 * 60_000 } as const;
 const once = process.argv.includes("--once");
-// One job at a time by default: felipe_readonly allows only 3 prod connections, shared with Felipe's own sessions.
-// Raise it (env) once the role's connection limit goes up.
-const CONCURRENCY = Math.max(1, Number(process.env.AUTOPILOT_WORKER_CONCURRENCY ?? 1));
+// Jobs run in parallel; only their prod queries queue. felipe_readonly allows 3 prod connections, and the skill's
+// prod-psql.sh / evals.sh repro wait for one of the Mac's 3 slots (prod-slot.sh) instead of failing.
+const CONCURRENCY = Math.max(1, Number(process.env.AUTOPILOT_WORKER_CONCURRENCY ?? 4));
 const run = promisify(execFile);
 
 const log = (line: string) => console.log(`${new Date().toISOString()} ${line}`);
@@ -87,10 +88,13 @@ async function pass(dm: string): Promise<void> {
     .filter((m) => !m.reactions?.some((r) => ["white_check_mark", "x"].includes(r.name)))
     .filter((m) => !running.has(m.ts))
     .reverse(); // oldest first
-  if (requests.length === 0) return;
+  // Cleanups need neither SSO nor prod: run them right away.
+  for (const request of requests.filter(isCleanup)) await cleanup(dm, request);
+  const steps = requests.filter((m) => !isCleanup(m));
+  if (steps.length === 0) return;
 
   if (!(await ssoValid())) {
-    for (const request of requests.filter((m) => !m.reactions?.some((r) => r.name === "key"))) {
+    for (const request of steps.filter((m) => !m.reactions?.some((r) => r.name === "key"))) {
       await react(dm, request.ts, "key");
       await slack.chat.postMessage({
         channel: dm,
@@ -101,20 +105,8 @@ async function pass(dm: string): Promise<void> {
     return;
   }
 
-  // Every step reads prod. When felipe_readonly's connection slots are all taken (other sessions share the role),
-  // leave the requests queued instead of burning a run; they're claimed once a slot frees up.
-  const busy = await prodBusy();
-  if (busy) {
-    for (const request of requests.filter((m) => !m.reactions?.some((r) => r.name === "hourglass"))) {
-      await react(dm, request.ts, "hourglass");
-      await slack.chat.postMessage({ channel: dm, thread_ts: request.ts, text: `⏳ Prod DB is busy (${busy}). I'll start this as soon as a connection frees up.` });
-    }
-    log(`prod DB busy (${busy}); ${requests.length} request(s) waiting`);
-    return;
-  }
-
-  // Up to CONCURRENCY at a time (default 1, oldest first): each job has its own worktree and the prod tunnel is shared.
-  for (const request of requests.slice(0, Math.max(0, CONCURRENCY - running.size))) {
+  // Up to CONCURRENCY at a time, oldest first: each job has its own worktree; prod queries queue for a slot.
+  for (const request of steps.slice(0, Math.max(0, CONCURRENCY - running.size))) {
     const work = runRequest(dm, request)
       .catch((error) => log(`${request.ts} couldn't report its result: ${error instanceof Error ? error.message : String(error)}`))
       .finally(() => running.delete(request.ts));
@@ -156,19 +148,40 @@ function headline(result: Exclude<JobResult, { ok: false }>): string {
   return result.greptile.outcome;
 }
 
-const PROD_PSQL = path.join(LIME_DIR, ".claude/skills/prod-issue-debug/scripts/prod-psql.sh");
+const isCleanup = (m: DmMessage) => (m.metadata?.event_payload as { step?: string } | undefined)?.step === "cleanup";
 
-/** Why prod can't take a new connection right now (e.g. "too many connections"), or undefined when it can. */
-async function prodBusy(): Promise<string | undefined> {
-  try {
-    await run(PROD_PSQL, ["-At", "-c", "select 1"], { timeout: 90_000 });
-    return undefined;
-  } catch (error) {
-    const text = String((error as { stderr?: string }).stderr ?? error);
-    if (/too many connections/i.test(text)) return "too many connections for felipe_readonly";
-    // Anything else (tunnel hiccup) shouldn't block the queue; the step reports its own errors.
-    return undefined;
+/** Where a job's prod pulls go: inside its job folder, so cleanup deletes them with it. */
+const pullsDir = (key: string) => path.join(WORK_DIR, key, "prod-pulls");
+
+/**
+ * Deletes what a finished job pulled from prod: its job folder (prod pulls, Slack attachments, scratch files) and
+ * the eval cases and results in its worktree. The worktree itself and its branch stay.
+ */
+async function cleanup(dm: string, request: DmMessage): Promise<void> {
+  const payload = request.metadata!.event_payload as unknown as JobRequest;
+  const removed: string[] = [];
+  const jobDir = path.join(WORK_DIR, payload.key);
+  if (payload.key && path.dirname(jobDir) === WORK_DIR && fs.existsSync(jobDir)) {
+    fs.rmSync(jobDir, { recursive: true, force: true });
+    removed.push("job folder");
   }
+  const evalsDir = payload.worktree && path.join(payload.worktree, "apps/ai/evals");
+  // Only a backend worktree next to the main checkout; everything in apps/ai/evals but the tracked README and
+  // manifests is local eval data.
+  if (evalsDir && payload.worktree!.startsWith(path.join(LIME_DIR, "backend") + path.sep) && fs.existsSync(evalsDir)) {
+    for (const entry of fs.readdirSync(evalsDir)) {
+      if (entry === "README.md" || entry === "manifests") continue;
+      fs.rmSync(path.join(evalsDir, entry), { recursive: true, force: true });
+      removed.push(`evals/${entry}`);
+    }
+  }
+  await slack.chat.postMessage({
+    channel: dm,
+    thread_ts: request.ts,
+    text: removed.length ? `🧹 Deleted: ${removed.join(", ")}` : "🧹 Nothing left to delete.",
+  });
+  await react(dm, request.ts, "white_check_mark");
+  log(`${payload.key} cleanup: ${removed.join(", ") || "nothing"}`);
 }
 
 async function ssoValid(): Promise<boolean> {
@@ -195,6 +208,7 @@ async function understand(request: JobRequest): Promise<Understanding> {
 This is an unattended run for parcerito's prompt-issue autopilot: nobody answers follow-up questions while it runs.
 Read-only: no code changes, commits, pushes, PRs, Linear writes or Slack posts. Prod reads through the skill's
 read-only scripts are fine. Put any files you write under ${dir}.
+${PROD_ONCE}
 
 Reported in Slack #${request.channelName}:
 ${thread}
@@ -224,6 +238,11 @@ async function threadFor(request: JobRequest, dir: string): Promise<string> {
   return text + attachments;
 }
 
+const PROD_ONCE = `Prod: pull the task once with the skill's pull-task.sh (it writes under $PROD_PULLS_DIR, which is this job's
+folder) and read those files afterwards. Check that folder first: an earlier step may have pulled it already. Save
+the output of any ad-hoc prod query there and reuse it instead of running it again. Prod connections are shared and
+queued, so keep queries few.`;
+
 const SHIP_RULES = (live: boolean) =>
   live
     ? `Felipe authorized this autopilot run to commit, push and open the PR. That overrides the "never commit / push /
@@ -248,6 +267,7 @@ ${SHIP_RULES(live)}
 
 Branch: ${request.branch ?? "make one from the Linear issue, or autopilot/<short-slug> without one"}. Make the worktree
 from origin/main next to the backend checkout (the skill's step 6 setup). Put scratch files under ${dir}.
+${PROD_ONCE}
 
 Reported in Slack #${request.channelName}:
 ${await threadFor(request, dir)}
@@ -290,7 +310,7 @@ Return outcome (pushed | blocked) and a short summary of what you changed or ans
 /** Runs one Claude Code session in the Lime folder with Felipe's skills and returns its structured output. */
 async function runAgent<T>(request: JobRequest, prompt: string, schema: unknown): Promise<T> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), STEP_TIMEOUT_MS[request.step]);
+  const timer = setTimeout(() => controller.abort(), STEP_TIMEOUT_MS[request.step as Step]);
   try {
     for await (const message of query({
       prompt,
@@ -310,6 +330,7 @@ async function runAgent<T>(request: JobRequest, prompt: string, schema: unknown)
             ? []
             : ["Bash(git push:*)", "Bash(git commit:*)", "Bash(gh pr:*)", "Bash(gh api:*)"]),
         ],
+        env: { ...process.env, PROD_PULLS_DIR: pullsDir(request.key) },
         outputFormat: { type: "json_schema", schema: schema as Record<string, unknown> },
         abortController: controller,
       },
