@@ -9,6 +9,8 @@ export const ACK_TEXT = "Noted 📝 I'm Felipe's agent: I added this to his plat
 
 // People often report in a burst of messages; wait for the burst to end before deciding.
 const QUIET_MS = 3 * 60_000;
+/** How far back a restart looks for reports it never reviewed. */
+const CATCH_UP_HOURS = 3;
 const CHANNEL_REFRESH_MS = 60 * 60_000;
 const MAX_TEXT = 1500;
 
@@ -87,6 +89,34 @@ export class IssueAcknowledger {
     if (this.autopilot?.watches(channelName)) {
       await this.autopilot.pickUp({ channel, channelName, rootTs, thread, title: verdict.title ?? "", reason: verdict.reason });
     }
+  }
+
+  /**
+   * Socket Mode doesn't replay events, and the quiet-window timers live in memory, so a restart (every deploy) drops
+   * reports that arrived while it was down or were still waiting out the window. At startup, review the last few
+   * hours' threads that were never acked; review() itself skips threads a teammate or the bot already answered.
+   */
+  async catchUp(hours = CATCH_UP_HOURS): Promise<void> {
+    if (!this.enabled) return;
+    await this.channelName(""); // loads the watched channels
+    const teamIds = [...this.config.ALLOWED_SLACK_USER_IDS, ...this.config.AGENDA_INTERNAL_USER_IDS];
+    const oldest = String(Date.now() / 1000 - hours * 3600);
+    let reviewed = 0;
+    for (const [channel, channelName] of this.channels) {
+      const history = await this.client.conversations.history({ channel, oldest, limit: 200 }).catch(() => null);
+      const roots = new Set<string>();
+      for (const m of history?.messages ?? []) {
+        if (!m.ts || !m.user || m.bot_id || teamIds.includes(m.user)) continue;
+        roots.add(m.thread_ts ?? m.ts);
+      }
+      for (const rootTs of roots) {
+        const key = `${channel}-${rootTs}`;
+        if (this.acked.has(key) || this.pending.has(key)) continue;
+        reviewed += 1;
+        await this.review(channel, channelName, rootTs, key).catch((error) => console.error(`[ack] catch-up ${key} failed`, error));
+      }
+    }
+    console.log(`[ack] catch-up: reviewed ${reviewed} thread(s) from the last ${hours}h`);
   }
 
   private markAcked(key: string): void {

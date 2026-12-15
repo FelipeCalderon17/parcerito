@@ -354,6 +354,8 @@ botUserId = auth.user_id ?? "";
 await app.start();
 agenda.start();
 autopilot.start();
+// Reports that arrived while the bot was restarting, or were still in their quiet window when it stopped.
+void acknowledger.catchUp().catch((error) => console.error("[ack] catch-up failed", error));
 if (config.DASHBOARD_TOKEN) {
   const names = new Map<string, string>();
   startDashboard({
