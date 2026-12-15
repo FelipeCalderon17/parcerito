@@ -250,7 +250,9 @@ oldest first (`AUTOPILOT_WORKER_CONCURRENCY`). Only their prod queries queue: th
 and the skill's `prod-psql.sh` and `evals.sh repro` wait for one of the Mac's 3 slots (`prod-slot.sh`, `PROD_DB_SLOTS`).
 Each job pulls prod once into `~/Desktop/Lime/UTILS/autopilot/<job>/prod-pulls` and reuses it. When the job ends
 (live in prod, PR closed, stopped), a cleanup request deletes the job folder and the worktree's eval cases.
-Job state lives in `/data/prompt-jobs/`.
+Reply `live` in a job's DM thread (or list its key, `<channel id>-<thread ts>`, in `AUTOPILOT_LIVE_JOBS`) to send just
+that job live while the rest stays in dry-run: it acks the thread, links or creates the real Linear issue, then posts
+the approved questions or reruns a blocked fix. Job state lives in `/data/prompt-jobs/`.
 
 The Mac worker runs under launchd (`~/Library/LaunchAgents/com.parcerito.autopilot-worker.plist`, log in
 `~/Library/Logs/parcerito-autopilot.log`); `npm run autopilot:worker -- --once` does a single pass.

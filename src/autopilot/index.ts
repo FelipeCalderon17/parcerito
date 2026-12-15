@@ -35,6 +35,7 @@ const DEPLOY_WARN_MS = 3 * 60 * 60_000;
 const DEPLOY_CHANNEL = "deployment-status";
 export const FIXED_TEXT = "this is fixed and live in prod ✅ If you see any issue related to it, let us know here.";
 const APPROVE_WORDS = /^(ok|okay|approve|approved|yes|si|sí|dale|go|post( it)?)[.!👍 ]*$/i;
+const LIVE_WORDS = /^(live|go live|en vivo)[.! ]*$/i;
 const RETRY_WORDS = /^(retry|again|otra vez|reintentar)[.! ]*$/i;
 const SKIP_WORDS = /^(skip|fix|no questions|sin preguntas)[.! ]*$/i;
 /** States where `skip`/`fix` still starts the fix: a dry-run preview, or live questions waiting on answers. */
@@ -75,6 +76,7 @@ export class Autopilot {
   /** Polls the Mac worker's results and sends reminders, once a minute. */
   start(): void {
     if (!this.enabled || this.timer) return;
+    void this.promoteConfiguredJobs();
     this.timer = setInterval(() => void this.tick(), TICK_MS);
     this.timer.unref();
   }
@@ -106,6 +108,11 @@ export class Autopilot {
 
   get dryRun(): boolean {
     return this.config.AUTOPILOT_MODE === "dry-run";
+  }
+
+  /** A job Felipe sent live (`live` in its DM thread, or AUTOPILOT_LIVE_JOBS) acts for real even in a dry run. */
+  private isDry(job: PromptJob): boolean {
+    return this.dryRun && job.mode !== "live";
   }
 
   /** Channels the autopilot watches: every channel the bot is in, minus the excluded ones. */
@@ -170,7 +177,7 @@ export class Autopilot {
         ehr: ehrFromChannel(input.channelName),
         title: input.title || `#${input.channelName}: prompt issue`,
         reason: input.reason,
-        mode: this.dryRun ? "dry-run" : "live",
+        mode: this.dryRun && existing?.mode !== "live" ? "dry-run" : "live",
         state: "picked_up",
         createdAt: now,
         updatedAt: now,
@@ -200,7 +207,48 @@ export class Autopilot {
 
   /** The Linear issue id the worker can look up; a dry run's placeholder (DRY-RUN-n) isn't one. */
   private realLinear(job: PromptJob): string | undefined {
-    return this.dryRun && job.linear?.action === "created" ? undefined : job.linear?.identifier;
+    return this.isDry(job) && job.linear?.action === "created" ? undefined : job.linear?.identifier;
+  }
+
+  /** Sends the jobs listed in AUTOPILOT_LIVE_JOBS live at startup (once each). */
+  private async promoteConfiguredJobs(): Promise<void> {
+    for (const key of this.config.AUTOPILOT_LIVE_JOBS) {
+      const job = this.jobs.get(key);
+      if (!job || job.mode === "live") continue;
+      await this.goLive(job, (message) => this.tellFelipe(message, job.approvalTs ?? job.noticeTs ?? job.requestTs)).catch((error) =>
+        console.error(`[autopilot] couldn't send ${key} live`, error),
+      );
+    }
+  }
+
+  /**
+   * Takes one dry-run job live: acks the thread, links or creates its Linear issue for real, then picks up where
+   * the dry run stopped (posts approved questions, restarts a blocked fix). Other jobs stay in dry-run.
+   */
+  private async goLive(job: PromptJob, say: (message: string) => Promise<unknown>): Promise<void> {
+    if (!this.isDry(job)) {
+      await say("This one is already live.");
+      return;
+    }
+    job.mode = "live";
+    this.jobs.save(job, "sent live by Felipe");
+    await this.client.chat.postMessage({ channel: job.channel, thread_ts: job.rootTs, text: AUTOPILOT_ACK_TEXT });
+    const thread = ((await this.client.conversations.replies({ channel: job.channel, ts: job.rootTs, limit: 100 })).messages ??
+      []) as ThreadMessage[];
+    job.linear = await this.linkLinear(job, thread);
+    this.jobs.save(job, `linear ${job.linear.action} ${job.linear.identifier}`);
+    const linear = `<${job.linear.url}|${job.linear.identifier}> (${job.linear.action})`;
+    if (job.state === "questions_previewed" && job.questionsText) {
+      await this.postQuestions(job, job.questionsText, false);
+      await say(`🛠️ Live: ${linear}. Posted the questions <${job.permalink}|in the thread>; I'll ping them if there's no answer in a day.`);
+    } else if (job.state === "fix_blocked" || job.state === "fix_previewed") {
+      await say(`🛠️ Live: ${linear}. Running the fix again; it waits for a free prod connection on your Mac.`);
+      await this.queueFix(job, "sent live by Felipe");
+    } else if (job.state === "awaiting_approval") {
+      await say(`🛠️ Live: ${linear}. Reply \`ok\` here and I'll post the questions in the thread.`);
+    } else {
+      await say(`🛠️ Live: ${linear}. It's at *${job.state.replaceAll("_", " ")}*; next steps run for real.`);
+    }
   }
 
   /**
@@ -388,6 +436,10 @@ export class Autopilot {
       await this.retry(job, say);
       return true;
     }
+    if (LIVE_WORDS.test(answer)) {
+      await this.goLive(job, say);
+      return true;
+    }
     if (job.state !== "awaiting_approval") {
       if (STOP_WORDS.test(answer) && FIXABLE_LATER.includes(job.state)) {
         job.state = "stopped";
@@ -428,7 +480,7 @@ export class Autopilot {
       const edited = !APPROVE_WORDS.test(answer);
       await this.postQuestions(job, edited ? answer : job.questionsText!, edited);
       await say(
-        this.dryRun
+        this.isDry(job)
           ? `🧪 Dry run: would post ${edited ? "your version" : "the draft"} in the thread. Nothing was sent.`
           : `Posted ✅ <${job.permalink}|in the thread>. I'll ping them if there's no answer in a day.`,
       );
@@ -456,7 +508,7 @@ export class Autopilot {
 
   private async postQuestions(job: PromptJob, text: string, edited: boolean): Promise<void> {
     job.questionsText = text;
-    if (this.dryRun) {
+    if (this.isDry(job)) {
       job.state = "questions_previewed";
       this.jobs.save(job, `questions previewed${edited ? " (edited)" : ""}`);
       return;
@@ -672,12 +724,12 @@ export class Autopilot {
   private async closeLoop(job: PromptJob): Promise<void> {
     const text = `${job.reporterId ? `<@${job.reporterId}> ` : ""}${FIXED_TEXT}`;
     const preview: string[] = [];
-    if (this.dryRun) preview.push(`Would reply in the thread: “${text}”`);
+    if (this.isDry(job)) preview.push(`Would reply in the thread: “${text}”`);
     else await this.client.chat.postMessage({ channel: job.channel, thread_ts: job.rootTs, text });
     const linear = this.realLinear(job);
     if (linear && this.config.LINEAR_API_KEY) {
       await new LinearClient(this.config.LINEAR_API_KEY, this.config.LINEAR_TEAM_KEY, {
-        dryRun: this.dryRun,
+        dryRun: this.isDry(job),
         log: (line) => preview.push(`Would ${line.replace("[linear dry-run] ", "run Linear ")}`),
       })
         .moveToDone(linear)
@@ -687,7 +739,7 @@ export class Autopilot {
     this.jobs.save(job, "live in prod, reporter told, Linear Done");
     await this.queueCleanup(job);
     await this.tellFelipe(
-      [`🎉 <${job.pr?.url}|The fix> for ${this.ref(job)} is live in prod. ${this.dryRun ? "" : "Told the reporter and moved Linear to Done."}`, ...preview.map((l) => `• ${l}`)]
+      [`🎉 <${job.pr?.url}|The fix> for ${this.ref(job)} is live in prod. ${this.isDry(job) ? "" : "Told the reporter and moved Linear to Done."}`, ...preview.map((l) => `• ${l}`)]
         .filter(Boolean)
         .join("\n"),
     );
@@ -716,7 +768,7 @@ export class Autopilot {
   private async linkLinear(job: PromptJob, thread: ThreadMessage[]) {
     if (!this.config.LINEAR_API_KEY) throw new Error("LINEAR_API_KEY is not set");
     const linear = new LinearClient(this.config.LINEAR_API_KEY, this.config.LINEAR_TEAM_KEY, {
-      dryRun: this.dryRun,
+      dryRun: this.isDry(job),
       log: (line) => console.log(`[autopilot] ${job.key} ${line}`),
     });
 
@@ -766,7 +818,7 @@ export class Autopilot {
   private async report(job: PromptJob): Promise<void> {
     const who = job.reporterId ? await this.userName(job.reporterId) : "someone";
     const linear = this.realLinear(job) && job.linear ? ` · <${job.linear.url}|${job.linear.identifier}>` : "";
-    const line = `${this.dryRun ? "🧪" : "🛠️"} <#${job.channel}> · ${who}: <${job.permalink}|${job.title}>${linear}`;
+    const line = `${this.isDry(job) ? "🧪" : "🛠️"} <#${job.channel}> · ${who}: <${job.permalink}|${job.title}>${linear}`;
     await this.tellFelipe(job.state === "failed" ? `${line}\n⚠️ \`${job.error}\`` : line);
   }
 }

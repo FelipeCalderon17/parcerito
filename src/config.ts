@@ -63,6 +63,8 @@ const schema = z.object({
   AUTOPILOT_MODE: z.enum(["off", "dry-run", "live"]).default("off"),
   // Channel names (no #) the autopilot ignores, e.g. internal team channels.
   AUTOPILOT_EXCLUDE_CHANNELS: list,
+  // Job keys (<channel id>-<thread ts>) to send live at startup while the rest stays in dry-run.
+  AUTOPILOT_LIVE_JOBS: list,
 
   LIME_REVIEW_API_URL: z.string().url().optional(),
   LIME_REVIEW_INGEST_KEY: z.string().min(32).optional(),
