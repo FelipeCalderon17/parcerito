@@ -52,6 +52,8 @@ export interface PromptJob {
   error?: string;
   /** The DM message that queued the current step for the Mac worker. */
   requestTs?: string;
+  /** When the Mac worker claimed the queued step (its ⚙️ on the request); unset while it's still in line. */
+  startedAt?: string;
   understanding?: Understanding;
   /** The DM message with the question draft Felipe approves. */
   approvalTs?: string;

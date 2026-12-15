@@ -350,6 +350,7 @@ export class Autopilot {
       unfurl_links: false,
     });
     job.requestTs = res.ts;
+    job.startedAt = undefined;
     job.state = `queued_${step}`;
     this.jobs.save(job, `queued ${step}`);
   }
@@ -392,6 +393,12 @@ export class Autopilot {
   private async collectResult(job: PromptJob): Promise<void> {
     if (!job.requestTs) return;
     const replies = await this.client.conversations.replies({ channel: await this.dm(), ts: job.requestTs, limit: 50 });
+    // The worker marks the request ⚙️ when it starts: the board shows "running" from then on.
+    const request = (replies.messages ?? [])[0] as { reactions?: { name?: string }[] } | undefined;
+    if (!job.startedAt && request?.reactions?.some((r) => r.name === "gear")) {
+      job.startedAt = new Date().toISOString();
+      this.jobs.save(job, "started on your Mac");
+    }
     const file = (replies.messages ?? [])
       .flatMap((m) => (m.files ?? []) as { name?: string; url_private_download?: string; url_private?: string }[])
       .findLast((f) => f.name === RESULT_FILE);

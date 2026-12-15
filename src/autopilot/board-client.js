@@ -27,7 +27,7 @@ ${j.questions?`<h4>${j.questionsPosted?"Questions posted":"Questions to approve"
 ${ask&&dry?'<p class="p-warn">This job is in dry run: posting only previews. Go live first to post in the thread.</p>':""}
 ${j.answers.length?`<h4>Answers</h4>${j.answers.map(a=>`<p class="p-text"><b>${h(a.who)}:</b> ${h(named(a.text))}</p>`).join("")}`:""}
 ${j.summary?`<h4>What I found</h4><p class="p-text">${h(j.summary)}</p>`:""}
-${j.fix?`<h4>Fix</h4><p class="p-text">${h(j.fix.summary)}</p><h4>Evidence</h4><p class="p-text">${h(j.fix.evidence)}</p>`:""}
+${j.fix?`<h4>${j.fix.previous?"Previous attempt (a new run is queued)":"Fix"}</h4><div class="${j.fix.previous?"p-old":""}"><p class="p-text">${h(j.fix.summary)}</p><h4>Evidence</h4><p class="p-text">${h(j.fix.evidence)}</p></div>`:""}
 ${j.error?`<h4>Error</h4><p class="p-text">${h(j.error)}</p>`:""}
 <h4>History</h4><ul class="p-log">${j.log.map(l=>`<li>${h(new Date(l.at).toLocaleString("en-US",{month:"short",day:"numeric",hour:"numeric",minute:"2-digit"}))} · ${h(l.event)}</li>`).join("")}</ul>
 </div>

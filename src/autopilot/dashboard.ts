@@ -26,7 +26,7 @@ const STATES: Record<JobState, { label: string; tone: Tone }> = {
   questions_posted: { label: "Waiting on reporter", tone: "them" },
   answered: { label: "Answered", tone: "busy" },
   ready_to_fix: { label: "Starting the fix", tone: "busy" },
-  queued_fix: { label: "Fixing on your Mac", tone: "busy" },
+  queued_fix: { label: "Fixing", tone: "busy" },
   fix_previewed: { label: "Fix ready (dry run)", tone: "you" },
   fix_blocked: { label: "Fix blocked", tone: "you" },
   pr_open: { label: "PR open", tone: "busy" },
@@ -54,6 +54,13 @@ export function ago(iso: string, now: number): string {
   return hours < 48 ? `${hours}h ago` : `${Math.round(hours / 24)}d ago`;
 }
 
+/** A queued step says whether the Mac is on it yet, and for how long. */
+export function stateLabel(job: PromptJob, now: number): string {
+  const base = STATES[job.state].label;
+  if (!job.state.startsWith("queued_")) return base;
+  return job.startedAt ? `${base} · running ${ago(job.startedAt, now).replace(" ago", "")} on your Mac` : `${base} · in line for your Mac`;
+}
+
 function card(job: PromptJob, names: Map<string, string>, now: number): string {
   const state = STATES[job.state];
   const reporter = job.reporterId ? (names.get(job.reporterId) ?? "reporter") : "someone";
@@ -73,7 +80,7 @@ function card(job: PromptJob, names: Map<string, string>, now: number): string {
   }</div>
   <h3><a href="${esc(job.permalink)}" target="_blank" rel="noopener">${esc(job.title)}</a></h3>
   <div class="who">${esc(reporter)} · <time datetime="${esc(job.updatedAt)}">${ago(job.updatedAt, now)}</time></div>
-  <div class="state"><i></i>${esc(state.label)}</div>
+  <div class="state"><i></i>${esc(stateLabel(job, now))}</div>
   ${note ? `<p class="note">${esc(note.slice(0, 160))}</p>` : ""}
   <nav>${links.join("")}</nav>
 </article>`;
@@ -93,26 +100,29 @@ export interface JobDetail {
   questions?: string;
   questionsPosted: boolean;
   answers: { who: string; text: string }[];
-  fix?: { summary: string; evidence: string };
+  /** The fix write-up; `previous` when it's from an earlier attempt and a new run is queued. */
+  fix?: { summary: string; evidence: string; previous: boolean };
   error?: string;
   log: { at: string; event: string }[];
 }
 
-export function jobDetail(job: PromptJob, names: Map<string, string>): JobDetail {
+export function jobDetail(job: PromptJob, names: Map<string, string>, now = Date.now()): JobDetail {
   return {
     key: job.key,
     title: job.title,
     permalink: job.permalink,
     channelName: job.channelName,
     state: job.state,
-    stateLabel: STATES[job.state].label,
+    stateLabel: stateLabel(job, now),
     tone: STATES[job.state].tone,
     mode: job.mode,
     summary: job.understanding?.summary,
     questions: job.questionsText,
     questionsPosted: Boolean(job.questionsTs),
     answers: (job.answers ?? []).map((a) => ({ who: names.get(a.user) ?? "reporter", text: a.text })),
-    fix: job.fix ? { summary: job.fix.summary, evidence: job.fix.evidence } : undefined,
+    fix: job.fix
+      ? { summary: job.fix.summary, evidence: job.fix.evidence, previous: ["ready_to_fix", "queued_fix"].includes(job.state) }
+      : undefined,
     error: job.error,
     log: job.log.slice(-8).reverse(),
   };
@@ -230,6 +240,7 @@ textarea.p-q{width:100%;min-height:260px;font:13px/1.5 "Schibsted Grotesk",sans-
 .btn:disabled{opacity:.5;cursor:wait}
 .p-msg{flex-basis:100%;font-size:12.5px;color:var(--mute)}
 .p-warn{margin-top:10px;font-size:12.5px;color:var(--them)}
+.p-old{opacity:.6;border-left:2px solid var(--line);padding-left:12px}
 .p-log{list-style:none;margin:0;padding:0;font:12px "JetBrains Mono",monospace;color:var(--mute)}
 .p-log li{padding:2px 0}
 footer{padding:0 28px 28px;color:var(--mute);font:11px "JetBrains Mono",monospace}
@@ -253,7 +264,7 @@ footer{padding:0 28px 28px;color:var(--mute);font:11px "JetBrains Mono",monospac
 </div>
 <main class="board">${columns}</main>
 <dialog id="panel" aria-labelledby="p-title"></dialog>
-<script id="jobs" type="application/json">${scriptJson(visible.map((j) => jobDetail(j, names)))}</script>
+<script id="jobs" type="application/json">${scriptJson(visible.map((j) => jobDetail(j, names, now)))}</script>
 <script id="people" type="application/json">${scriptJson(Object.fromEntries(names))}</script>
 <footer>Updated ${new Date(now).toLocaleString("en-US", { timeZone: "America/Bogota", dateStyle: "medium", timeStyle: "short" })} · refreshes every minute</footer>
 <script>

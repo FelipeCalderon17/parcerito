@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it, test } from "node:test";
 import { answersSettled, deployVerdict, fixContext, inParallel, parseDeployMessages, latestGreptileVerdict, parsePrUrl, pickIssue, reminderDue, reporterOf } from "../src/autopilot/index.js";
-import { ago, renderBoard } from "../src/autopilot/dashboard.js";
+import { ago, renderBoard, stateLabel } from "../src/autopilot/dashboard.js";
 import { FYI_BY_EHR, greptileScore, renderQuestions } from "../src/autopilot/questions.js";
 import { autopilotSince, ehrFromChannel, JobStore, parsePermalink, type PromptJob } from "../src/autopilot/jobs.js";
 
@@ -240,7 +240,7 @@ describe("dashboard", () => {
     assert.ok(!html.includes("<boxes>"));
     assert.ok(!html.includes("DRY-RUN-1"));
     assert.ok(html.includes("Needs your ok"));
-    assert.ok(html.includes("Fixing on your Mac"));
+    assert.ok(html.includes("Fixing · in line for your Mac"));
   });
 
   it("drops finished jobs after two weeks but keeps active ones", () => {
@@ -253,5 +253,15 @@ describe("dashboard", () => {
   it("says how long ago", () => {
     assert.equal(ago("2026-12-15T11:30:00Z", now), "30m ago");
     assert.equal(ago("2026-12-13T12:00:00Z", now), "2d ago");
+  });
+});
+
+describe("board state label", () => {
+  const now = Date.parse("2026-12-15T12:00:00Z");
+  const base = { key: "k", channel: "C", channelName: "c", rootTs: "1", permalink: "", title: "t", reason: "", mode: "live" as const, createdAt: "", updatedAt: "", log: [] };
+  it("tells in line from running for queued steps", () => {
+    assert.equal(stateLabel({ ...base, state: "queued_fix" }, now), "Fixing · in line for your Mac");
+    assert.equal(stateLabel({ ...base, state: "queued_fix", startedAt: "2026-12-15T11:35:00Z" }, now), "Fixing · running 25m on your Mac");
+    assert.equal(stateLabel({ ...base, state: "pr_open" }, now), "PR open");
   });
 });
