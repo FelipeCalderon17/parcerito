@@ -240,8 +240,9 @@ the bot is in (minus `AUTOPILOT_EXCLUDE_CHANNELS`), Parcerito:
    (GitHub check runs when GH_TOKEN can read checks, else the #deployment-status messages: invite the bot there),
    then tells the reporter in the thread "this is fixed and live in prod ✅ …" and moves the Linear issue to Done.
 
-Dry-run never posts in channels, writes to Linear or pushes (the worker blocks git commit/push and gh pr): approving a
-draft only previews it, and `skip` runs the fix up to a green check and leaves the worktree. DM the bot
+Dry-run never posts in channels or writes to Linear: approving a draft only previews it, and the closing "fixed"
+message and the Linear move are DMed to you instead. The fix still opens a real PR and runs the Greptile loop.
+understand-issue is always read-only (the worker blocks git commit/push and gh pr for it). DM the bot
 `autopilot <slack message link>` to run it on one thread by hand, or `autopilot today` / `autopilot since 2026-12-14`
 to pick up every prompt issue reported in that window. `skip` (or `fix`) under a draft also works after `ok`: it
 starts the fix from a dry-run preview, or in live without waiting for the answers. The Mac worker runs up to

@@ -59,7 +59,7 @@ const schema = z.object({
 
   // Prompt-issue autopilot: picks up prompt/form issues reported in any channel the bot is in, acks the thread,
   // links or creates the Linear issue, asks the questions, fixes, opens the PR and closes the loop (see README).
-  // dry-run: nothing is posted to channels, written to Linear or pushed; every step is DMed to you as a preview.
+  // dry-run: nothing is posted to channels or written to Linear (DMed to you instead); fixes still open real PRs.
   AUTOPILOT_MODE: z.enum(["off", "dry-run", "live"]).default("off"),
   // Channel names (no #) the autopilot ignores, e.g. internal team channels.
   AUTOPILOT_EXCLUDE_CHANNELS: list,

@@ -91,7 +91,7 @@ export type Step = "understand" | "fix" | "greptile";
 export interface JobRequest {
   key: string;
   step: Step;
-  /** Dry runs never commit, push or open a PR. Missing means dry-run. */
+  /** "dry-run" never commits, pushes or opens a PR (understand-issue always runs this way). Missing means dry-run. */
   mode?: "dry-run" | "live";
   channel: string;
   channelName: string;

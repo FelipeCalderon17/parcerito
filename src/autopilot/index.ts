@@ -166,13 +166,12 @@ export class Autopilot {
       "picked up",
     );
 
-    const preview: string[] = [];
     try {
-      if (this.dryRun) preview.push(`Would reply in the thread: “${AUTOPILOT_ACK_TEXT}”`);
       // A forced re-run doesn't ack the same thread twice.
-      else if (existing?.mode !== "live") await this.client.chat.postMessage({ channel: job.channel, thread_ts: job.rootTs, text: AUTOPILOT_ACK_TEXT });
-
-      job.linear = await this.linkLinear(job, input.thread, preview);
+      if (!this.dryRun && existing?.mode !== "live") {
+        await this.client.chat.postMessage({ channel: job.channel, thread_ts: job.rootTs, text: AUTOPILOT_ACK_TEXT });
+      }
+      job.linear = await this.linkLinear(job, input.thread);
       job.state = "linked";
       this.jobs.save(job, `linear ${job.linear.action} ${job.linear.identifier}`);
     } catch (error) {
@@ -181,7 +180,7 @@ export class Autopilot {
       this.jobs.save(job, `failed: ${job.error}`);
       console.error(`[autopilot] ${key} failed`, error);
     }
-    await this.report(job, preview);
+    await this.report(job);
     if (job.state === "linked") await this.queueStep(job, "understand");
     return job;
   }
@@ -256,7 +255,9 @@ export class Autopilot {
     const request: JobRequest = {
       key: job.key,
       step,
-      mode: this.dryRun ? "dry-run" : "live",
+      // Dry-run holds back channel posts and Linear writes only: the fix still ships a real PR. understand-issue is
+      // read-only either way.
+      mode: step === "understand" ? "dry-run" : "live",
       channel: job.channel,
       channelName: job.channelName,
       rootTs: job.rootTs,
@@ -266,12 +267,12 @@ export class Autopilot {
     };
     const what = {
       understand: `understand-issue on ${this.ref(job)}`,
-      fix: `the fix (prod-issue-debug → evals → ${this.dryRun ? "no PR in a dry run" : "PR"}) on ${this.ref(job)}`,
+      fix: `the fix (prod-issue-debug → evals → PR) on ${this.ref(job)}`,
       greptile: `Greptile round ${job.greptile?.rounds ?? 1} (${request.greptileScore ?? "?"}/5) on <${job.pr?.url}|the PR> for ${this.ref(job)}`,
     }[step];
     const res = await this.client.chat.postMessage({
       channel: await this.dm(),
-      text: `⏳ Queued for your Mac: ${what}. The worker picks it up while your Mac is on and AWS SSO is valid.`,
+      text: `⏳ Queued for your Mac: ${what}`,
       metadata: { event_type: JOB_EVENT, event_payload: request as unknown as Record<string, string> },
       unfurl_links: false,
     });
@@ -636,11 +637,11 @@ export class Autopilot {
   }
 
   /** Finds the Linear issue citing this thread (Dotterino's or ours) and moves it to In Progress, or creates one. */
-  private async linkLinear(job: PromptJob, thread: ThreadMessage[], preview: string[]) {
+  private async linkLinear(job: PromptJob, thread: ThreadMessage[]) {
     if (!this.config.LINEAR_API_KEY) throw new Error("LINEAR_API_KEY is not set");
     const linear = new LinearClient(this.config.LINEAR_API_KEY, this.config.LINEAR_TEAM_KEY, {
       dryRun: this.dryRun,
-      log: (line) => preview.push(`Would ${line.replace("[linear dry-run] ", "run Linear ")}`),
+      log: (line) => console.log(`[autopilot] ${job.key} ${line}`),
     });
 
     // Issues citing the thread are updated after its first message.
@@ -685,21 +686,12 @@ export class Autopilot {
     return info?.user?.real_name || info?.user?.name || `<@${userId}>`;
   }
 
-  /** DMs Felipe what happened (or, in dry-run, what would have). */
-  private async report(job: PromptJob, preview: string[]): Promise<void> {
-    const head = this.dryRun ? "🧪 *Autopilot dry run*" : "🛠️ *Autopilot picked up a prompt issue*";
-    const linear = job.linear
-      ? `${job.linear.action === "created" ? "Created" : job.linear.action === "moved" ? "Moved to In Progress" : "Linked"} <${job.linear.url}|${job.linear.identifier}>`
-      : undefined;
-    const lines = [
-      `${head} in <#${job.channel}>: <${job.permalink}|thread>`,
-      `*${job.title}*`,
-      `Reporter: ${job.reporterId ? `<@${job.reporterId}>` : "unknown"} · EHR: ${job.ehr ?? "unknown"} · ${job.reason}`,
-      linear && `Linear: ${linear}`,
-      ...preview.map((line) => `• ${line}`),
-      job.state === "failed" ? `⚠️ Failed: \`${job.error}\`` : "Next: understand-issue on your Mac.",
-    ].filter(Boolean);
-    await this.tellFelipe(lines.join("\n"));
+  /** One short DM line: channel, who reported it and what, linked to the thread (and the Linear issue when real). */
+  private async report(job: PromptJob): Promise<void> {
+    const who = job.reporterId ? await this.userName(job.reporterId) : "someone";
+    const linear = this.realLinear(job) && job.linear ? ` · <${job.linear.url}|${job.linear.identifier}>` : "";
+    const line = `${this.dryRun ? "🧪" : "🛠️"} <#${job.channel}> · ${who}: <${job.permalink}|${job.title}>${linear}`;
+    await this.tellFelipe(job.state === "failed" ? `${line}\n⚠️ \`${job.error}\`` : line);
   }
 }
 
