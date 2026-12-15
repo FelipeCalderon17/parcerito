@@ -1,13 +1,32 @@
 // Browser script for the autopilot board (dashboard.ts inlines it): the job panel and its buttons.
 // Plain JS, no build step; the server reads this file as text.
-const JOBS=JSON.parse(document.getElementById("jobs").textContent);
-const PEOPLE=JSON.parse(document.getElementById("people").textContent);
+let JOBS=JSON.parse(document.getElementById("jobs").textContent);
+let PEOPLE=JSON.parse(document.getElementById("people").textContent);
 const panel=document.getElementById("panel");
 const h=t=>String(t??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c]);
 const named=t=>String(t??"").replace(/<@([A-Z0-9]+)>/g,(_,id)=>"@"+(PEOPLE[id]||id));
 const unnamed=t=>Object.entries(PEOPLE).sort((a,b)=>b[1].length-a[1].length).reduce((x,[id,n])=>x.split("@"+n).join("<@"+id+">"),t);
 const slack=t=>String(t).replace(/<([^|>]+)\|([^>]+)>/g,"$2").replace(/\*([^*]+)\*/g,"$1");
-let refresh=setTimeout(()=>location.reload(),60000);
+// Every minute: fetch the board and swap in what changed, without reloading the page (no flash, no re-animation).
+let refresh=setTimeout(update,60000);
+async function update(){
+  clearTimeout(refresh);
+  try{
+    const r=await fetch(location.pathname,{cache:"no-store"});
+    if(r.ok){
+      const doc=new DOMParser().parseFromString(await r.text(),"text/html");
+      for(const sel of [".stats",".board","footer"]){
+        const now=document.querySelector(sel),next=doc.querySelector(sel);
+        if(now&&next) now.innerHTML=next.innerHTML;
+      }
+      JOBS=JSON.parse(doc.getElementById("jobs").textContent);
+      PEOPLE=JSON.parse(doc.getElementById("people").textContent);
+      bind();
+      apply(location.hash.slice(1)||"all");
+    }
+  }catch(e){}
+  if(!panel.open) refresh=setTimeout(update,60000);
+}
 function open(key){
   const j=JOBS.find(x=>x.key===key); if(!j) return;
   clearTimeout(refresh);
@@ -49,11 +68,15 @@ async function act(j,a){
     const body=await r.json().catch(()=>({}));
     if(!r.ok) throw new Error(body.error||r.statusText);
     msg.textContent=(body.said||[]).map(slack).join(" ")||"Done.";
-    setTimeout(()=>location.reload(),2500);
+    setTimeout(()=>panel.close(),2500);
   }catch(e){msg.textContent="Couldn't do it: "+e.message;panel.querySelectorAll(".btn").forEach(b=>b.disabled=false);}
 }
-panel.addEventListener("close",()=>{refresh=setTimeout(()=>location.reload(),60000)});
+panel.addEventListener("close",()=>update());
+function bind(){
 document.querySelectorAll(".card[data-key]").forEach(c=>{
   c.addEventListener("click",e=>{if(!e.target.closest("a")) open(c.dataset.key)});
   c.addEventListener("keydown",e=>{if(e.key==="Enter") open(c.dataset.key)});
 });
+}
+bind();
+setTimeout(()=>document.body.classList.add("loaded"),600);

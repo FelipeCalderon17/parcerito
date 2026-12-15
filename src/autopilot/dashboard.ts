@@ -200,6 +200,7 @@ border-radius:999px;padding:6px 12px;cursor:pointer;transition:.15s}
 .card{position:relative;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px 12px 16px;
 transition:transform .15s,box-shadow .15s;animation:in .35s ease both}
 .card::before{content:"";position:absolute;left:0;top:10px;bottom:10px;width:3px;border-radius:0 3px 3px 0;background:var(--tone)}
+.loaded .card{animation:none}
 .card:hover{transform:translateY(-2px);box-shadow:0 8px 24px -14px color-mix(in srgb,var(--ink) 45%,transparent)}
 .tone-you{--tone:var(--you)}.tone-them{--tone:var(--them)}.tone-busy{--tone:var(--busy)}.tone-good{--tone:var(--good)}.tone-idle{--tone:var(--idle)}
 .tone-idle{opacity:.72}
