@@ -99,6 +99,18 @@ async function pass(dm: string): Promise<void> {
     return;
   }
 
+  // Every step reads prod. When felipe_readonly's connection slots are all taken (other sessions share the role),
+  // leave the requests queued instead of burning a run; they're claimed once a slot frees up.
+  const busy = await prodBusy();
+  if (busy) {
+    for (const request of requests.filter((m) => !m.reactions?.some((r) => r.name === "hourglass"))) {
+      await react(dm, request.ts, "hourglass");
+      await slack.chat.postMessage({ channel: dm, thread_ts: request.ts, text: `⏳ Prod DB is busy (${busy}). I'll start this as soon as a connection frees up.` });
+    }
+    log(`prod DB busy (${busy}); ${requests.length} request(s) waiting`);
+    return;
+  }
+
   // Several at a time: each job has its own worktree, the prod tunnel is shared and evals check needs no database.
   for (const request of requests.slice(0, Math.max(0, CONCURRENCY - running.size))) {
     const work = runRequest(dm, request)
@@ -140,6 +152,21 @@ function headline(result: Exclude<JobResult, { ok: false }>): string {
   if ("understanding" in result) return `${result.understanding.questions.length} questions`;
   if ("fix" in result) return `${result.fix.outcome}${result.fix.prUrl ? ` ${result.fix.prUrl}` : ""}`;
   return result.greptile.outcome;
+}
+
+const PROD_PSQL = path.join(LIME_DIR, ".claude/skills/prod-issue-debug/scripts/prod-psql.sh");
+
+/** Why prod can't take a new connection right now (e.g. "too many connections"), or undefined when it can. */
+async function prodBusy(): Promise<string | undefined> {
+  try {
+    await run(PROD_PSQL, ["-At", "-c", "select 1"], { timeout: 90_000 });
+    return undefined;
+  } catch (error) {
+    const text = String((error as { stderr?: string }).stderr ?? error);
+    if (/too many connections/i.test(text)) return "too many connections for felipe_readonly";
+    // Anything else (tunnel hiccup) shouldn't block the queue; the step reports its own errors.
+    return undefined;
+  }
 }
 
 async function ssoValid(): Promise<boolean> {

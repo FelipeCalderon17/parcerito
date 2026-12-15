@@ -55,6 +55,8 @@ export interface PromptJob {
   understanding?: Understanding;
   /** The DM message with the question draft Felipe approves. */
   approvalTs?: string;
+  /** The latest DM notice that takes a reply (retry / stop). */
+  noticeTs?: string;
   /** The questions as posted (Felipe's edit when he pasted one). */
   questionsText?: string;
   questionsTs?: string;

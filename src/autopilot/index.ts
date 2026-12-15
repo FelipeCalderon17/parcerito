@@ -2,6 +2,7 @@ import type { WebClient } from "@slack/web-api";
 import { classify, type ThreadMessage } from "../agenda/ack.js";
 import { type LinkedIssue, LinearClient } from "../agenda/linear.js";
 import type { Config } from "../config.js";
+import { chunkMessage } from "../slack-format.js";
 import { ehrFromChannel, JobStore, type PromptJob } from "./jobs.js";
 import {
   type FixOutcome,
@@ -34,6 +35,7 @@ const DEPLOY_WARN_MS = 3 * 60 * 60_000;
 const DEPLOY_CHANNEL = "deployment-status";
 export const FIXED_TEXT = "this is fixed and live in prod ✅ If you see any issue related to it, let us know here.";
 const APPROVE_WORDS = /^(ok|okay|approve|approved|yes|si|sí|dale|go|post( it)?)[.!👍 ]*$/i;
+const RETRY_WORDS = /^(retry|again|otra vez|reintentar)[.! ]*$/i;
 const SKIP_WORDS = /^(skip|fix|no questions|sin preguntas)[.! ]*$/i;
 /** States where `skip`/`fix` still starts the fix: a dry-run preview, or live questions waiting on answers. */
 const FIXABLE_LATER = ["questions_previewed", "questions_posted", "answered"];
@@ -130,9 +132,20 @@ export class Autopilot {
     return res.ts;
   }
 
+  /** Short reference: channel and title linked to the thread, plus the Linear issue when it's real. */
   private ref(job: PromptJob): string {
-    const linear = job.linear ? `<${job.linear.url}|${job.linear.identifier}>` : job.title;
-    return `${linear} (<${job.permalink}|thread> in <#${job.channel}>)`;
+    const linear = this.realLinear(job) && job.linear ? ` · <${job.linear.url}|${job.linear.identifier}>` : "";
+    return `<#${job.channel}> · <${job.permalink}|${job.title}>${linear}`;
+  }
+
+  /**
+   * One short DM line; anything long goes in its thread, in chunks Slack won't split. Returns the line's ts:
+   * Felipe answers (ok / skip / retry / stop) in that thread.
+   */
+  private async notify(head: string, details?: string): Promise<string | undefined> {
+    const ts = await this.tellFelipe(head);
+    if (details?.trim() && ts) for (const chunk of chunkMessage(details)) await this.tellFelipe(chunk, ts);
+    return ts;
   }
 
   /** Starts a job for the thread; returns the existing job when it was already picked up. */
@@ -309,7 +322,11 @@ export class Autopilot {
       job.state = step === "understand" ? "failed" : step === "fix" ? "fix_blocked" : "greptile_blocked";
       job.error = result.error;
       this.jobs.save(job, `${step} failed: ${result.error}`);
-      await this.tellFelipe(`⚠️ The ${step} step failed on your Mac for ${this.ref(job)}: \`${result.error}\``);
+      job.noticeTs = await this.notify(
+        `⚠️ ${step} failed on your Mac: ${this.ref(job)}. Reply \`retry\` in this thread to run it again.`,
+        `\`${result.error}\``,
+      );
+      this.jobs.save(job);
       return;
     }
     if ("understanding" in result) await this.onUnderstood(job, result.understanding);
@@ -320,22 +337,14 @@ export class Autopilot {
   private async onUnderstood(job: PromptJob, u: Understanding): Promise<void> {
     job.understanding = u;
     if (u.questions.length === 0) {
-      await this.tellFelipe(`🧠 Understood ${this.ref(job)}, no questions needed.\n${u.summary}\n\nStarting the fix.`);
+      await this.notify(`🧠 No questions needed, starting the fix: ${this.ref(job)}`, u.summary);
       await this.queueFix(job, "no questions");
       return;
     }
     const draft = renderQuestions(u, { reporterId: job.reporterId, ehr: job.ehr });
-    const ts = await this.tellFelipe(
-      [
-        `📝 *Questions to approve* for ${this.ref(job)}${this.dryRun ? " (dry run: approving only previews it)" : ""}`,
-        "Reply in this thread: `ok` to post it, `skip` to go to the fix without asking, `stop` to drop the job, or paste your edited version to post that instead.",
-        "",
-        "*Draft for the thread:*",
-        draft,
-        "",
-        "*What I found:*",
-        u.summary,
-      ].join("\n"),
+    const ts = await this.notify(
+      `📝 ${u.questions.length} question(s) to approve: ${this.ref(job)}. Reply in this thread: \`ok\`, \`skip\`, \`stop\` or your edited version.`,
+      `*Draft for the thread:*\n${draft}\n\n*What I found:*\n${u.summary}`,
     );
     job.approvalTs = ts;
     job.questionsText = draft;
@@ -343,12 +352,19 @@ export class Autopilot {
     this.jobs.save(job, `drafted ${u.questions.length} questions`);
   }
 
-  /** Felipe's reply under a question draft in the DM. Returns false when the thread isn't a draft. */
+  /**
+   * Felipe's reply in the DM thread of one of the job's messages (question draft, a notice, a queued step).
+   * Returns false when the thread isn't the autopilot's.
+   */
   async onApprovalReply(threadTs: string, text: string): Promise<boolean> {
-    const job = this.jobs.list().find((j) => j.approvalTs === threadTs);
+    const job = this.jobs.list().find((j) => [j.approvalTs, j.noticeTs, j.requestTs].includes(threadTs));
     if (!job) return false;
     const say = (message: string) => this.tellFelipe(message, threadTs);
     const answer = text.trim();
+    if (RETRY_WORDS.test(answer)) {
+      await this.retry(job, say);
+      return true;
+    }
     if (job.state !== "awaiting_approval") {
       if (STOP_WORDS.test(answer) && FIXABLE_LATER.includes(job.state)) {
         job.state = "stopped";
@@ -364,8 +380,12 @@ export class Autopilot {
             : "Starting the fix with my suggested answers as the working assumptions.",
         );
         await this.queueFix(job, answered ? "fix forced by Felipe" : "questions skipped by Felipe");
+      } else if (STOP_WORDS.test(answer)) {
+        job.state = "stopped";
+        this.jobs.save(job, "stopped by Felipe");
+        await say("Stopped 🛑 I won't touch this one again.");
       } else {
-        await say(`This one is already past approval (${job.state}).`);
+        await say(`It's at *${job.state.replaceAll("_", " ")}* now. Here I understand \`retry\` (after a failure) and \`stop\`.`);
       }
       return true;
     }
@@ -388,6 +408,24 @@ export class Autopilot {
       );
     }
     return true;
+  }
+
+  /** Runs the failed or stopped step again. */
+  private async retry(job: PromptJob, say: (message: string) => Promise<unknown>): Promise<void> {
+    job.error = undefined;
+    if (job.state === "failed" && !job.understanding) {
+      await say("Running understand-issue again 🔁");
+      await this.queueStep(job, "understand");
+    } else if (job.state === "fix_blocked" || job.state === "fix_previewed") {
+      await say("Running the fix again 🔁");
+      await this.queueFix(job, "retried by Felipe");
+    } else if (job.state === "greptile_blocked" && job.pr) {
+      await say("Running another Greptile round 🔁");
+      job.greptile = { ...(job.greptile ?? { requestedAt: new Date().toISOString() }), rounds: (job.greptile?.rounds ?? 0) + 1 };
+      await this.queueStep(job, "greptile", { prUrl: job.pr.url, worktree: job.fix?.worktree, greptileScore: job.greptile.score });
+    } else {
+      await say(`Nothing to retry: it's at *${job.state.replaceAll("_", " ")}*.`);
+    }
   }
 
   private async postQuestions(job: PromptJob, text: string, edited: boolean): Promise<void> {
@@ -420,9 +458,11 @@ export class Autopilot {
     }
     job.state = "answered";
     this.jobs.save(job, "answered");
-    await this.tellFelipe(
-      `💬 <@${msg.user}> answered on ${this.ref(job)}:\n> ${msg.text.slice(0, 800).replace(/\n/g, "\n> ")}\n\nThe fix starts once the thread has been quiet for 10 minutes. Reply \`stop\` under the questions draft to hold it.`,
+    job.noticeTs = await this.notify(
+      `💬 Answered: ${this.ref(job)}. The fix starts after 10 quiet minutes; reply \`stop\` here to hold it.`,
+      `> ${msg.text.slice(0, 3000).replace(/\n/g, "\n> ")}`,
     );
+    this.jobs.save(job);
   }
 
   private async onFixed(job: PromptJob, fix: FixOutcome): Promise<void> {
@@ -434,24 +474,27 @@ export class Autopilot {
       job.greptile = { rounds: 0, requestedAt: new Date().toISOString() };
       job.state = "pr_open";
       this.jobs.save(job, `PR opened ${pr.url}`);
-      await this.tellFelipe(
-        `🚀 PR opened for ${this.ref(job)}: ${pr.url}\n${fix.summary}\n\n*Evidence:*\n${fix.evidence}\n\nWaiting for Greptile; I'll keep fixing until it's 5/5.`,
-      );
+      job.noticeTs = await this.notify(`🚀 <${pr.url}|PR #${pr.number}> opened: ${this.ref(job)}`, `${fix.summary}\n\n*Evidence:*\n${fix.evidence}`);
+      this.jobs.save(job);
       return;
     }
     if (fix.outcome === "ready_no_pr") {
       job.state = "fix_previewed";
       this.jobs.save(job, "fix ready (dry run, not pushed)");
-      await this.tellFelipe(
-        `🧪 Dry run: the fix for ${this.ref(job)} is green but nothing was pushed.\n${fix.summary}\n\n*Evidence:*\n${fix.evidence}${fix.worktree ? `\n\nWorktree: \`${fix.worktree}\`` : ""}`,
+      job.noticeTs = await this.notify(
+        `🧪 Fix green, not pushed: ${this.ref(job)}`,
+        `${fix.summary}\n\n*Evidence:*\n${fix.evidence}${fix.worktree ? `\n\nWorktree: \`${fix.worktree}\`` : ""}`,
       );
+      this.jobs.save(job);
       return;
     }
     job.state = "fix_blocked";
     this.jobs.save(job, `fix stopped: ${fix.outcome}`);
-    await this.tellFelipe(
-      `🛑 The fix for ${this.ref(job)} stopped (*${fix.outcome.replace("_", " ")}*):\n${fix.summary}${fix.evidence ? `\n\n*Evidence:*\n${fix.evidence}` : ""}${fix.worktree ? `\n\nWorktree: \`${fix.worktree}\`` : ""}`,
+    job.noticeTs = await this.notify(
+      `🛑 Fix stopped (${fix.outcome.replaceAll("_", " ")}): ${this.ref(job)}. Reply \`retry\` in this thread to run it again.`,
+      `${fix.summary}${fix.evidence ? `\n\n*Evidence:*\n${fix.evidence}` : ""}${fix.worktree ? `\n\nWorktree: \`${fix.worktree}\`` : ""}`,
     );
+    this.jobs.save(job);
   }
 
   /** Reads Greptile's summary comment on the PR; below 5/5 it queues another round on the Mac. */
@@ -477,9 +520,10 @@ export class Autopilot {
     } else if (g.rounds >= MAX_GREPTILE_ROUNDS) {
       job.state = "greptile_blocked";
       this.jobs.save(job, `greptile ${verdict.score}/5 after ${g.rounds} rounds`);
-      await this.tellFelipe(
-        `⚠️ Greptile is still at ${verdict.score}/5 on <${job.pr.url}|the PR> for ${this.ref(job)} after ${g.rounds} rounds. Over to you.`,
+      job.noticeTs = await this.notify(
+        `⚠️ Greptile still ${verdict.score}/5 after ${g.rounds} rounds on <${job.pr.url}|the PR>: ${this.ref(job)}. Reply \`retry\` here for one more round.`,
       );
+      this.jobs.save(job);
     } else {
       g.rounds += 1;
       await this.queueStep(job, "greptile", { prUrl: job.pr.url, worktree: job.fix?.worktree, greptileScore: verdict.score });
@@ -490,14 +534,18 @@ export class Autopilot {
     if (result.outcome === "blocked" || !job.greptile) {
       job.state = "greptile_blocked";
       this.jobs.save(job, "greptile round blocked");
-      await this.tellFelipe(`⚠️ Greptile round on <${job.pr?.url}|the PR> for ${this.ref(job)} needs you:\n${result.summary}`);
+      job.noticeTs = await this.notify(
+        `⚠️ Greptile round needs you on <${job.pr?.url}|the PR>: ${this.ref(job)}. Reply \`retry\` here to run another round.`,
+        result.summary,
+      );
+      this.jobs.save(job);
       return;
     }
     job.greptile.requestedAt = at;
     job.greptile.polledAt = undefined;
     job.state = "pr_open";
     this.jobs.save(job, `greptile round ${job.greptile.rounds} pushed`);
-    await this.tellFelipe(`🔁 Greptile round ${job.greptile.rounds} on <${job.pr?.url}|the PR>: ${result.summary}\nAsked Greptile to review again.`);
+    await this.notify(`🔁 Greptile round ${job.greptile.rounds} pushed, review requested again: ${this.ref(job)}`, result.summary);
   }
 
   private async github<T>(pathname: string): Promise<T> {
