@@ -24,7 +24,8 @@
     "agency-docs": "tsx scripts/agency-docs.ts",
     "megan-topics": "tsx --env-file=.env scripts/megan-topics.ts",
     "review:publish": "tsx --env-file=.env scripts/publish-review.ts",
-    "duplicates": "tsx --env-file=.env scripts/duplicates.ts"
+    "duplicates": "tsx --env-file=.env scripts/duplicates.ts",
+    "autopilot:worker": "tsx --env-file=.env scripts/autopilot-worker.ts"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.3.293",

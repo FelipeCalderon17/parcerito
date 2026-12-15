@@ -1,0 +1,133 @@
+import fs from "node:fs";
+import path from "node:path";
+import type { Understanding } from "./questions.js";
+
+export type Ehr = "axxess" | "netsmart" | "kantime" | "wellsky";
+
+/**
+ * Where a job stands: picked_up → linked → queued_understand (the Mac worker runs understand-issue) →
+ * awaiting_approval (Felipe reviews the questions) → questions_posted → ready_to_fix, or straight to ready_to_fix
+ * when there are no questions. Then queued_fix (the Mac worker runs prod-issue-debug and opens the PR) → pr_open ⇄
+ * queued_greptile (fixing Greptile's comments) → ready_for_review at 5/5 → merged → closed once the merge is live in
+ * prod (the reporter is told in the thread and the Linear issue goes to Done), or pr_closed when closed unmerged.
+ */
+export type JobState =
+  | "picked_up"
+  | "linked"
+  | "queued_understand"
+  | "awaiting_approval"
+  | "questions_posted"
+  | "questions_previewed"
+  | "answered"
+  | "ready_to_fix"
+  | "queued_fix"
+  | "fix_previewed"
+  | "fix_blocked"
+  | "pr_open"
+  | "queued_greptile"
+  | "greptile_blocked"
+  | "ready_for_review"
+  | "merged"
+  | "pr_closed"
+  | "closed"
+  | "stopped"
+  | "failed";
+
+export interface PromptJob {
+  /** `<channel>-<root ts>`, one job per Slack thread. */
+  key: string;
+  channel: string;
+  channelName: string;
+  rootTs: string;
+  permalink: string;
+  /** The service-team member who reported it; questions and the closing message tag them. */
+  reporterId?: string;
+  ehr?: Ehr;
+  title: string;
+  /** The classifier's one-line reason. */
+  reason: string;
+  mode: "dry-run" | "live";
+  state: JobState;
+  linear?: { identifier: string; url: string; action: "created" | "moved" | "linked" };
+  error?: string;
+  /** The DM message that queued the current step for the Mac worker. */
+  requestTs?: string;
+  understanding?: Understanding;
+  /** The DM message with the question draft Felipe approves. */
+  approvalTs?: string;
+  /** The questions as posted (Felipe's edit when he pasted one). */
+  questionsText?: string;
+  questionsTs?: string;
+  questionsPostedAt?: string;
+  remindedAt?: string;
+  escalatedAt?: string;
+  answers?: { user: string; ts: string; text: string }[];
+  /** Linear's branch name for the issue. */
+  branch?: string;
+  fix?: { summary: string; evidence: string; worktree?: string };
+  pr?: {
+    url: string;
+    number: number;
+    repo: string;
+    mergeSha?: string;
+    mergedAt?: string;
+    checkedAt?: string;
+    /** Set once Felipe was told the deploy failed or can't be seen, so he's told once. */
+    deployWarnedAt?: string;
+  };
+  greptile?: { rounds: number; requestedAt: string; score?: number; scoredAt?: string; polledAt?: string };
+  createdAt: string;
+  updatedAt: string;
+  log: { at: string; event: string }[];
+}
+
+/** One JSON file per job under `<DATA_DIR>/prompt-jobs`, so a restart picks up where it left off. */
+export class JobStore {
+  private readonly dir: string;
+
+  constructor(dataDir: string) {
+    this.dir = path.join(dataDir, "prompt-jobs");
+    fs.mkdirSync(this.dir, { recursive: true });
+  }
+
+  private file(key: string): string {
+    return path.join(this.dir, `${key.replace(/[^A-Za-z0-9.-]/g, "_")}.json`);
+  }
+
+  get(key: string): PromptJob | undefined {
+    const file = this.file(key);
+    return fs.existsSync(file) ? (JSON.parse(fs.readFileSync(file, "utf8")) as PromptJob) : undefined;
+  }
+
+  list(): PromptJob[] {
+    return fs
+      .readdirSync(this.dir)
+      .filter((name) => name.endsWith(".json"))
+      .map((name) => JSON.parse(fs.readFileSync(path.join(this.dir, name), "utf8")) as PromptJob);
+  }
+
+  save(job: PromptJob, event?: string): PromptJob {
+    const now = new Date().toISOString();
+    job.updatedAt = now;
+    if (event) job.log.push({ at: now, event });
+    fs.writeFileSync(this.file(job.key), JSON.stringify(job, null, 2));
+    return job;
+  }
+
+  delete(key: string): void {
+    fs.rmSync(this.file(key), { force: true });
+  }
+}
+
+/** The EHR named in a channel like `absolute-hhh-netsmart-chat`. */
+export function ehrFromChannel(channelName: string): Ehr | undefined {
+  return channelName.match(/axxess|netsmart|kantime|wellsky/i)?.[0].toLowerCase() as Ehr | undefined;
+}
+
+/** `https://x.slack.com/archives/C123/p1797338865552309?thread_ts=1797338000.000100` → channel + thread root. */
+export function parsePermalink(link: string): { channel: string; rootTs: string; messageTs: string } | undefined {
+  const match = link.match(/archives\/([A-Z0-9]+)\/p(\d{10})(\d{6})(?:\?[^\s>|]*?thread_ts=(\d{10}\.\d{6}))?/);
+  if (!match) return undefined;
+  const messageTs = `${match[2]}.${match[3]}`;
+  return { channel: match[1]!, rootTs: match[4] ?? messageTs, messageTs };
+}

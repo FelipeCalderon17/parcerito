@@ -1,0 +1,278 @@
+/**
+ * Prompt-issue autopilot, Mac side. Railway can't reach prod (AWS SSO) or Felipe's skills and backend checkout, so
+ * it queues those steps as DM messages (metadata event JOB_EVENT) and this worker runs them here:
+ *   ⚙️ reaction = claimed, ✅ = result uploaded, ❌ = failed (the result file says why), 🔑 = waiting for AWS SSO.
+ * The result goes back as RESULT_FILE in the request's thread, where Railway picks it up.
+ *
+ *   npm run autopilot:worker            # loop (launchd keeps it running, see README)
+ *   npm run autopilot:worker -- --once  # one pass, for testing
+ */
+import { execFile } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import { query } from "@anthropic-ai/claude-agent-sdk";
+import { WebClient } from "@slack/web-api";
+import { saveAttachments, slackFiles } from "../src/attachments.js";
+import {
+  FIX_SCHEMA,
+  type FixOutcome,
+  GREPTILE_SCHEMA,
+  type GreptileOutcome,
+  JOB_EVENT,
+  type JobRequest,
+  type JobResult,
+  RESULT_FILE,
+  UNDERSTANDING_SCHEMA,
+  type Understanding,
+} from "../src/autopilot/questions.js";
+import { loadConfig } from "../src/config.js";
+
+const config = loadConfig();
+const slack = new WebClient(config.SLACK_BOT_TOKEN);
+const LIME_DIR = process.env.AUTOPILOT_LIME_DIR ?? path.join(os.homedir(), "Desktop/Lime");
+const WORK_DIR = path.join(LIME_DIR, "UTILS/autopilot");
+const POLL_MS = 60_000;
+const STEP_TIMEOUT_MS = { understand: 60 * 60_000, fix: 3 * 60 * 60_000, greptile: 90 * 60_000 } as const;
+const once = process.argv.includes("--once");
+const run = promisify(execFile);
+
+const log = (line: string) => console.log(`${new Date().toISOString()} ${line}`);
+
+interface DmMessage {
+  ts: string;
+  bot_id?: string;
+  metadata?: { event_type?: string; event_payload?: Record<string, unknown> };
+  reactions?: { name: string }[];
+}
+
+async function main(): Promise<void> {
+  const recipient = config.AGENDA_RECIPIENT_ID ?? config.ALLOWED_SLACK_USER_IDS[0]!;
+  const dm = (await slack.conversations.open({ users: recipient })).channel!.id!;
+  log(`autopilot worker up, watching DM ${dm}`);
+  do {
+    try {
+      await pass(dm);
+    } catch (error) {
+      log(`pass failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (!once) await new Promise((resolve) => setTimeout(resolve, POLL_MS));
+  } while (!once);
+}
+
+async function pass(dm: string): Promise<void> {
+  const history = await slack.conversations.history({ channel: dm, limit: 100, include_all_metadata: true });
+  const requests = ((history.messages ?? []) as DmMessage[])
+    .filter((m) => m.metadata?.event_type === JOB_EVENT)
+    .filter((m) => !m.reactions?.some((r) => ["white_check_mark", "x"].includes(r.name)))
+    .reverse(); // oldest first
+  if (requests.length === 0) return;
+
+  if (!(await ssoValid())) {
+    for (const request of requests.filter((m) => !m.reactions?.some((r) => r.name === "key"))) {
+      await react(dm, request.ts, "key");
+      await slack.chat.postMessage({
+        channel: dm,
+        thread_ts: request.ts,
+        text: "🔑 Waiting for AWS SSO on your Mac: run `aws sso login --profile limeai-data` and I'll pick this up.",
+      });
+    }
+    return;
+  }
+
+  // One step at a time: it opens prod tunnels and a backend worktree.
+  const request = requests[0]!;
+  const payload = request.metadata!.event_payload as unknown as JobRequest;
+  log(`claiming ${payload.step} for ${payload.key} (${payload.linear ?? "no Linear issue"})`);
+  await react(dm, request.ts, "gear");
+  let result: JobResult;
+  try {
+    result =
+      payload.step === "fix"
+        ? { ok: true, step: "fix", fix: await fix(payload) }
+        : payload.step === "greptile"
+          ? { ok: true, step: "greptile", greptile: await greptile(payload) }
+          : { ok: true, step: "understand", understanding: await understand(payload) };
+  } catch (error) {
+    result = { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+  await slack.files.uploadV2({
+    channel_id: dm,
+    thread_ts: request.ts,
+    filename: RESULT_FILE,
+    content: JSON.stringify(result, null, 2),
+    initial_comment: result.ok ? `✅ ${payload.step} done on your Mac: ${headline(result)}` : `❌ ${payload.step} failed on your Mac: \`${result.error}\``,
+  });
+  await slack.reactions.remove({ channel: dm, timestamp: request.ts, name: "gear" }).catch(() => {});
+  await react(dm, request.ts, result.ok ? "white_check_mark" : "x");
+  log(`${payload.key} ${payload.step}: ${result.ok ? headline(result) : `failed: ${result.error}`}`);
+}
+
+function headline(result: Exclude<JobResult, { ok: false }>): string {
+  if ("understanding" in result) return `${result.understanding.questions.length} questions`;
+  if ("fix" in result) return `${result.fix.outcome}${result.fix.prUrl ? ` ${result.fix.prUrl}` : ""}`;
+  return result.greptile.outcome;
+}
+
+async function ssoValid(): Promise<boolean> {
+  try {
+    await run("aws", ["sts", "get-caller-identity", "--profile", "limeai-data"], { timeout: 30_000 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function react(channel: string, timestamp: string, name: string): Promise<void> {
+  await slack.reactions.add({ channel, timestamp, name }).catch(() => {});
+}
+
+/** Runs the understand-issue skill unattended in the Lime folder and returns its structured result. */
+async function understand(request: JobRequest): Promise<Understanding> {
+  const dir = path.join(WORK_DIR, request.key);
+  fs.mkdirSync(dir, { recursive: true });
+  const thread = await threadFor(request, dir);
+
+  const prompt = `/understand-issue ${request.linear ?? "(no Linear issue yet; work from the Slack thread)"}
+
+This is an unattended run for parcerito's prompt-issue autopilot: nobody answers follow-up questions while it runs.
+Read-only: no code changes, commits, pushes, PRs, Linear writes or Slack posts. Prod reads through the skill's
+read-only scripts are fine. Put any files you write under ${dir}.
+
+Reported in Slack #${request.channelName}:
+${thread}
+
+When you're done, return:
+- topic: a short topic for the question message's opening line ("on the <topic>:").
+- summary: what is asked, what Lime does today and what needs to be done, in a few short sentences for Felipe.
+- questions: only what must be answered before a fix, at most 5. They go to the person who reported it in the
+  thread (a coder or clinician at the agency), not to Megan or Kim. Each one has its context and the question in one
+  paragraph, 2 to 4 options, and exactly one option marked suggested with its reason. Plain words, no ticket numbers,
+  no patient names or other PHI. Don't ask what the transcript, the chart, the OASIS manual or an existing ruling
+  already answers. Return an empty list when nothing needs asking.`;
+
+  return runAgent<Understanding>(request, prompt, UNDERSTANDING_SCHEMA);
+}
+
+/** Thread text plus saved attachments, as the agent sees the report. */
+async function threadFor(request: JobRequest, dir: string): Promise<string> {
+  const replies = await slack.conversations.replies({ channel: request.channel, ts: request.rootTs, limit: 100 });
+  const messages = replies.messages ?? [];
+  const text = messages.map((m) => `${m.user ? `<@${m.user}>` : (m.bot_profile?.name ?? "bot")}: ${m.text ?? ""}`).join("\n");
+  const attachments = await saveAttachments(
+    messages.flatMap((m) => slackFiles(m.files)),
+    path.join(dir, "attachments"),
+    config.SLACK_BOT_TOKEN,
+  );
+  return text + attachments;
+}
+
+const SHIP_RULES = (live: boolean) =>
+  live
+    ? `Felipe authorized this autopilot run to commit, push and open the PR. That overrides the "never commit / push /
+open PRs" memory rule for this run only. Every other rule still holds: branch from origin/main, never bump
+*_PROMPTS_VERSION, \`pnpm typecheck\` before every push, never --no-verify, lowercase commitlint subject, re-read the
+full staged diff before committing, PR body from the pr skill (Summary / Evidence / Merge Danger, visit ids only, no
+patient data), comment "@greptile please review." right after opening the PR. No Linear or Slack writes: the
+autopilot does those.`
+    : `DRY RUN: do not commit, push or open a PR, and no Linear or Slack writes. Stop once everything is green and leave
+the worktree in place for Felipe to look at.`;
+
+/** Runs prod-issue-debug end to end: worktree, evals red → green, tests, then (live) the PR. */
+async function fix(request: JobRequest): Promise<FixOutcome> {
+  const live = request.mode === "live";
+  const dir = path.join(WORK_DIR, request.key);
+  fs.mkdirSync(dir, { recursive: true });
+  const prompt = `/prod-issue-debug ${request.linear ?? "(no Linear issue yet; work from the Slack thread)"}
+
+Unattended run for parcerito's prompt-issue autopilot: nobody answers follow-up questions while it runs, and the
+clinical questions round already happened (below), so don't hold questions for a new round.
+${SHIP_RULES(live)}
+
+Branch: ${request.branch ?? "make one from the Linear issue, or autopilot/<short-slug> without one"}. Make the worktree
+from origin/main next to the backend checkout (the skill's step 6 setup). Put scratch files under ${dir}.
+
+Reported in Slack #${request.channelName}:
+${await threadFor(request, dir)}
+
+${request.context ?? ""}
+
+Do the skill's steps: pull the reported task, check whether main already fixes it, evals repro (must be REPRODUCED),
+the prompt fix under the layer and ratchet rules, evals check (must PASS: reported visit FIXED, no control
+REGRESSION), the relevant jest suites, biome on the changed files and \`pnpm typecheck\`. Record the eval trace.
+Stop and report instead of guessing when: repro is NOT REPRODUCED (outcome not_reproduced), check still fails after
+two prompt attempts (check_failed), or the answers are unclear, contradict each other, or a default would need a
+ruling nobody gave (blocked).
+
+Return:
+- outcome: pr_opened (live, PR open, Greptile asked) | ready_no_pr (dry run, all green) | not_reproduced | check_failed | blocked
+- summary: what was wrong, the fix, and its reach, in a few sentences for Felipe
+- evidence: the eval proof (x of 5 → y of 5 per visit and role, Needs review / Other fields / Filled fields), tests, typecheck
+- prUrl, branch, worktree when you have them`;
+  return runAgent<FixOutcome>(request, prompt, FIX_SCHEMA);
+}
+
+/** One Greptile round: handle its comments on the PR, re-prove, push, ask again. */
+async function greptile(request: JobRequest): Promise<GreptileOutcome> {
+  const prompt = `/pr-code-review ${request.prUrl}
+
+Unattended run for parcerito's prompt-issue autopilot. This is my own PR (Felipe's); Greptile scored it
+${request.greptileScore ?? "below 5"}/5. Work in the existing worktree ${request.worktree ?? `for branch ${request.branch}`}.
+Read the PR's review bodies (pulls/N/reviews) and Greptile's summary and inline comments. Fix what's right; for what's
+wrong, reply on the thread with the evidence. Check Greptile's suggested code against the schema and prod before
+taking it. If you change a prompt, re-run \`evals.sh check\` with the final text and update the PR's Evidence.
+${SHIP_RULES(true)}
+After pushing, rebase on origin/main if GitHub shows the PR behind or conflicting, then comment "@greptile please review."
+Stop with outcome blocked (and say why) when a comment needs a clinical ruling, a product decision, or a change much
+bigger than the PR.
+
+Return outcome (pushed | blocked) and a short summary of what you changed or answered.`;
+  return runAgent<GreptileOutcome>(request, prompt, GREPTILE_SCHEMA);
+}
+
+/** Runs one Claude Code session in the Lime folder with Felipe's skills and returns its structured output. */
+async function runAgent<T>(request: JobRequest, prompt: string, schema: unknown): Promise<T> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), STEP_TIMEOUT_MS[request.step]);
+  try {
+    for await (const message of query({
+      prompt,
+      options: {
+        cwd: LIME_DIR,
+        model: config.CLAUDE_MODEL,
+        effort: "high",
+        settingSources: ["user", "project", "local"],
+        permissionMode: "bypassPermissions",
+        allowDangerouslySkipPermissions: true,
+        disallowedTools: [
+          "mcp__linear__save_issue",
+          "mcp__linear__save_comment",
+          "mcp__claude_ai_Slack__slack_send_message",
+          // A dry run (and understand-issue, always) can't ship anything, whatever the model decides.
+          ...(request.mode === "live" && request.step !== "understand"
+            ? []
+            : ["Bash(git push:*)", "Bash(git commit:*)", "Bash(gh pr:*)", "Bash(gh api:*)"]),
+        ],
+        outputFormat: { type: "json_schema", schema: schema as Record<string, unknown> },
+        abortController: controller,
+      },
+    })) {
+      if (message.type === "assistant") {
+        for (const block of message.message.content) {
+          if (block.type === "tool_use") log(`  ${request.key} ${request.step}: ${block.name}`);
+        }
+      }
+      if (message.type !== "result") continue;
+      if (message.subtype !== "success" || !message.structured_output) {
+        throw new Error(`${request.step} stopped early (${message.subtype}): ${"result" in message ? String(message.result).slice(0, 300) : ""}`);
+      }
+      return message.structured_output as T;
+    }
+    throw new Error(`${request.step} returned no result`);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+await main();

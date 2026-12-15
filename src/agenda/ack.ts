@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import type { WebClient } from "@slack/web-api";
+import type { Autopilot } from "../autopilot/index.js";
 import type { Config } from "../config.js";
 
 export const ACK_TEXT = "Noted 📝 I'm Felipe's agent: I added this to his plate and he'll follow up.";
@@ -12,6 +13,7 @@ const CHANNEL_REFRESH_MS = 60 * 60_000;
 const MAX_TEXT = 1500;
 
 export interface ThreadMessage {
+  ts?: string;
   user?: string;
   bot_id?: string;
   text?: string;
@@ -34,13 +36,14 @@ export class IssueAcknowledger {
     private readonly config: Config,
     private readonly client: WebClient,
     private readonly botUserId: () => string,
+    private readonly autopilot?: Autopilot,
   ) {
     this.ackedFile = path.join(config.DATA_DIR, "agenda", "acked-threads.json");
     this.acked = new Set(fs.existsSync(this.ackedFile) ? JSON.parse(fs.readFileSync(this.ackedFile, "utf8")) : []);
   }
 
   get enabled(): boolean {
-    return this.config.AGENDA_CHANNELS.length > 0;
+    return this.config.AGENDA_CHANNELS.length > 0 || Boolean(this.autopilot?.enabled);
   }
 
   /** Called for every channel message; cheap until a thread goes quiet. */
@@ -75,8 +78,15 @@ export class IssueAcknowledger {
     const verdict = await classify(this.config, channelName, thread, this.config.AGENDA_INTERNAL_USER_IDS);
     console.log(`[ack] ${key}: ${verdict.kind} (${verdict.reason})`);
     if (verdict.kind !== "prompts_or_forms") return;
-    await this.client.chat.postMessage({ channel, thread_ts: rootTs, text: ACK_TEXT });
+    const isAgendaChannel = this.config.AGENDA_CHANNELS.includes(channelName);
+    // Live autopilot posts its own reply; in dry-run the agenda channels keep the old one.
+    if (isAgendaChannel && !(this.autopilot?.enabled && !this.autopilot.dryRun)) {
+      await this.client.chat.postMessage({ channel, thread_ts: rootTs, text: ACK_TEXT });
+    }
     this.markAcked(key);
+    if (this.autopilot?.watches(channelName)) {
+      await this.autopilot.pickUp({ channel, channelName, rootTs, thread, title: verdict.title ?? "", reason: verdict.reason });
+    }
   }
 
   private markAcked(key: string): void {
@@ -98,7 +108,8 @@ export class IssueAcknowledger {
           cursor,
         });
         for (const c of page.channels ?? []) {
-          if (c.id && c.name && this.config.AGENDA_CHANNELS.includes(c.name)) byId.set(c.id, c.name);
+          if (!c.id || !c.name) continue;
+          if (this.config.AGENDA_CHANNELS.includes(c.name) || this.autopilot?.watches(c.name)) byId.set(c.id, c.name);
         }
         cursor = page.response_metadata?.next_cursor || undefined;
       } while (cursor);
@@ -114,7 +125,12 @@ export function needsAck(thread: ThreadMessage[], opts: { teamIds: string[]; bot
   return !thread.some((m) => (m.user && opts.teamIds.includes(m.user)) || m.user === opts.botUserId);
 }
 
-type Verdict = { kind: "prompts_or_forms" | "other_issue" | "not_an_issue"; reason: string };
+export type Verdict = {
+  kind: "prompts_or_forms" | "other_issue" | "not_an_issue";
+  reason: string;
+  /** Short Linear issue title, only for prompts_or_forms. */
+  title?: string;
+};
 
 export async function classify(
   config: Config,
@@ -142,6 +158,9 @@ Classify the latest service-team message:
 - not_an_issue: thanks, greetings, "ok/will check", status updates, scheduling, praise, or something the
   thread already shows as answered or resolved.
 
+For prompts_or_forms also give a short Linear issue title naming the agency, form and field(s), e.g.
+"Absolute SN SoC: A1255 Transportation defaults to Yes". No patient names. Otherwise leave title empty.
+
 Thread:
 ${JSON.stringify(messages, null, 1)}
 `.trim();
@@ -163,6 +182,7 @@ ${JSON.stringify(messages, null, 1)}
           properties: {
             kind: { type: "string", enum: ["prompts_or_forms", "other_issue", "not_an_issue"] },
             reason: { type: "string", description: "One short line" },
+            title: { type: "string", description: "Linear issue title for prompts_or_forms, else empty" },
           },
         },
       },

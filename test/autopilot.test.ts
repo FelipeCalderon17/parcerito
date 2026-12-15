@@ -1,0 +1,182 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { answersSettled, deployVerdict, fixContext, parseDeployMessages, latestGreptileVerdict, parsePrUrl, pickIssue, reminderDue, reporterOf } from "../src/autopilot/index.js";
+import { FYI_BY_EHR, greptileScore, renderQuestions } from "../src/autopilot/questions.js";
+import { ehrFromChannel, JobStore, parsePermalink, type PromptJob } from "../src/autopilot/jobs.js";
+
+test("parsePermalink: a root message and a reply inside a thread", () => {
+  assert.deepEqual(parsePermalink("https://lime.slack.com/archives/C0C73DGECR0/p1797338865552309"), {
+    channel: "C0C73DGECR0",
+    rootTs: "1797338865.552309",
+    messageTs: "1797338865.552309",
+  });
+  assert.deepEqual(
+    parsePermalink("https://lime.slack.com/archives/C0C73DGECR0/p1797338999000100?thread_ts=1797338865.552309&cid=C0C73DGECR0"),
+    { channel: "C0C73DGECR0", rootTs: "1797338865.552309", messageTs: "1797338999.000100" },
+  );
+  assert.equal(parsePermalink("https://example.com/nope"), undefined);
+});
+
+test("ehrFromChannel: reads the EHR from the channel name", () => {
+  assert.equal(ehrFromChannel("absolute-hhh-netsmart-chat"), "netsmart");
+  assert.equal(ehrFromChannel("mission-axxess"), "axxess");
+  assert.equal(ehrFromChannel("prompts-and-evals"), undefined);
+});
+
+test("reporterOf: the latest service-team message, skipping the team and bots", () => {
+  const thread = [
+    { ts: "1", user: "UDAIS", text: "A1255 defaults to Yes" },
+    { ts: "2", user: "UCODER2", text: "same here" },
+    { ts: "3", user: "UFELIPE", text: "looking" },
+    { ts: "4", user: "UDOTTERINO", bot_id: "B1", text: "filed" },
+  ];
+  assert.equal(reporterOf(thread, ["UFELIPE"], "UBOT"), "UCODER2");
+  assert.equal(reporterOf([{ ts: "1", user: "UFELIPE" }], ["UFELIPE"], "UBOT"), undefined);
+});
+
+test("pickIssue: prefers an issue in progress and ignores closed ones", () => {
+  const issue = (identifier: string, stateType: string) => ({ identifier, title: "", url: "", state: "", stateType });
+  assert.equal(pickIssue([issue("ENG-1", "triage"), issue("ENG-2", "started")])?.identifier, "ENG-2");
+  assert.equal(pickIssue([issue("ENG-1", "completed"), issue("ENG-3", "triage")])?.identifier, "ENG-3");
+  assert.equal(pickIssue([issue("ENG-1", "canceled")]), undefined);
+});
+
+test("JobStore: saves, reads back and logs events", () => {
+  const store = new JobStore(fs.mkdtempSync(path.join(os.tmpdir(), "jobs-")));
+  const job: PromptJob = {
+    key: "C1-1797338865.552309",
+    channel: "C1",
+    channelName: "x",
+    rootTs: "1797338865.552309",
+    permalink: "",
+    title: "t",
+    reason: "r",
+    mode: "dry-run",
+    state: "picked_up",
+    createdAt: "",
+    updatedAt: "",
+    log: [],
+  };
+  store.save(job, "picked up");
+  store.save({ ...store.get(job.key)!, state: "linked" }, "linked");
+  assert.equal(store.get(job.key)?.state, "linked");
+  assert.deepEqual(store.get(job.key)?.log.map((e) => e.event), ["picked up", "linked"]);
+  assert.equal(store.list().length, 1);
+});
+
+test("renderQuestions: Felipe's format with the reporter tagged and the EHR's FYI", () => {
+  const text = renderQuestions(
+    {
+      topic: "A1255 Transportation answers",
+      summary: "s",
+      questions: [
+        {
+          text: "The nurse said there are no transportation issues. Should A1255 be No?",
+          options: [{ text: "No", suggested: true, reason: "the nurse said it" }, { text: "Leave it blank" }, { text: "Something else" }],
+        },
+      ],
+    },
+    { reporterId: "UDAIS", ehr: "netsmart" },
+  );
+  assert.equal(
+    text,
+    [
+      "<@UDAIS> on the A1255 Transportation answers:",
+      "",
+      "1. The nurse said there are no transportation issues. Should A1255 be No?",
+      "a) No ← my suggestion, because the nurse said it",
+      "b) Leave it blank",
+      "c) Something else",
+      "",
+      `FYI <@${FYI_BY_EHR.netsmart}>`,
+      "",
+      "Thanks!",
+    ].join("\n"),
+  );
+});
+
+test("renderQuestions: no FYI line for an EHR without a contact, and never more than 5 questions", () => {
+  const q = { text: "q", options: [{ text: "a" }, { text: "b" }] };
+  const text = renderQuestions({ topic: "t", summary: "", questions: Array(7).fill(q) }, { ehr: "wellsky" });
+  assert.equal(text.match(/^\d\. /gm)?.length, 5);
+  assert.doesNotMatch(text, /FYI/);
+});
+
+test("reminderDue: ping after a day, escalate a day after the ping, then nothing", () => {
+  const day = 24 * 60 * 60_000;
+  const posted = Date.parse("2026-12-15T10:00:00Z");
+  const job = { state: "questions_posted", questionsPostedAt: new Date(posted).toISOString() } as PromptJob;
+  assert.equal(reminderDue(job, posted + day - 1), undefined);
+  assert.equal(reminderDue(job, posted + day), "ping");
+  const reminded = { ...job, remindedAt: new Date(posted + day).toISOString() };
+  assert.equal(reminderDue(reminded, posted + 2 * day - 1), undefined);
+  assert.equal(reminderDue(reminded, posted + 2 * day), "escalate");
+  assert.equal(reminderDue({ ...reminded, escalatedAt: "x" }, posted + 9 * day), undefined);
+  assert.equal(reminderDue({ ...job, state: "ready_to_fix" }, posted + 9 * day), undefined);
+});
+
+test("answersSettled: waits 10 quiet minutes after the last answer", () => {
+  const last = 1797348649;
+  const job = { answers: [{ user: "U", ts: `${last - 100}.000100`, text: "a" }, { user: "U", ts: `${last}.000200`, text: "b" }] } as PromptJob;
+  assert.equal(answersSettled(job, last * 1000 + 9 * 60_000), false);
+  assert.equal(answersSettled(job, last * 1000 + 10 * 60_000 + 1000), true);
+  assert.equal(answersSettled({} as PromptJob, Date.now()), false);
+});
+
+test("fixContext: answers when there are some, suggested options when Felipe skipped the questions", () => {
+  const understanding = {
+    topic: "t",
+    summary: "facility staff rule",
+    questions: [{ text: "Who is the caregiver?", options: [{ text: "Staff", suggested: true }, { text: "Nobody" }] }],
+  };
+  const answered = fixContext({ understanding, questionsText: "Q", answers: [{ user: "UDAIS", ts: "1", text: "a) staff" }] } as PromptJob);
+  assert.match(answered, /<@UDAIS>: a\) staff/);
+  assert.doesNotMatch(answered, /Suggested answers/);
+  const skipped = fixContext({ understanding } as PromptJob);
+  assert.match(skipped, /Who is the caregiver\? → Staff/);
+  assert.match(skipped, /working assumptions/);
+});
+
+test("parsePrUrl and the Greptile verdict: newest summary comment after the request, with its score", () => {
+  assert.deepEqual(parsePrUrl("https://github.com/getlimeai/backend/pull/1797"), {
+    url: "https://github.com/getlimeai/backend/pull/1797",
+    repo: "getlimeai/backend",
+    number: 1797,
+  });
+  assert.equal(greptileScore("<!-- greptile_summary -->\n<h2>Confidence Score: 4/5<a href"), 4);
+  const comments = [
+    { user: { login: "linear-code[bot]" }, body: "linkback", updated_at: "2026-12-15T14:45:19Z" },
+    { user: { login: "greptile-apps[bot]" }, body: "<!-- greptile_summary --> Confidence Score: 3/5", updated_at: "2026-12-15T14:48:22Z" },
+  ];
+  assert.deepEqual(latestGreptileVerdict(comments, "2026-12-15T14:45:00Z"), { score: 3, at: "2026-12-15T14:48:22Z" });
+  assert.equal(latestGreptileVerdict(comments, "2026-12-15T14:50:00Z"), undefined);
+});
+
+test("deployVerdict: live on any successful deploy at or after the merge, failed, unseen after 3 h, else pending", () => {
+  const hour = 60 * 60_000;
+  const run = (sha: string, status: string, conclusion: string | null) => ({ sha, status, conclusion });
+  assert.equal(deployVerdict([run("merge", "in_progress", null)], "merge", hour), "pending");
+  assert.equal(deployVerdict([run("merge", "completed", "success")], "merge", hour), "live");
+  assert.equal(deployVerdict([run("merge", "completed", "failure")], "merge", hour), "failed");
+  assert.equal(deployVerdict([run("merge", "completed", "failure"), run("later", "completed", "success")], "merge", hour), "live");
+  assert.equal(deployVerdict([], "merge", hour), "pending");
+  assert.equal(deployVerdict([], "merge", 3 * hour), "unseen");
+});
+
+test("parseDeployMessages: reads the deploy-status workflow's Slack messages", () => {
+  const sha = "0dc7d5461346ebbc361d3e7dfeb3f370bf9b8fb4";
+  const msg = (text: string) => ({
+    text,
+    attachments: [{ blocks: [{ type: "context", elements: [{ text: `<https://github.com/getlimeai/backend/commit/${sha}|\`0dc7d54\`>` }] }] }],
+  });
+  assert.deepEqual(parseDeployMessages([msg(":white_check_mark: Production deploy succeeded (backend): x")]), [
+    { sha, status: "completed", conclusion: "success" },
+  ]);
+  assert.equal(parseDeployMessages([msg(":information_source: Production deploy was superseded by a newer deploy (backend): x")])[0]?.conclusion, "superseded");
+  assert.equal(parseDeployMessages([msg(":x: Production deploy failed (Failed) (backend): x")])[0]?.conclusion, "failure");
+  assert.deepEqual(parseDeployMessages([msg(":warning: Production deploy status is unknown (workflow failure); check the pipeline (backend): x")]), []);
+  assert.equal(deployVerdict([{ sha, status: "completed", conclusion: "superseded" }], sha, 60_000), "pending");
+});

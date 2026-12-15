@@ -219,3 +219,31 @@ publish only with `--publish`; `npm run review:publish` imports only existing lo
 `npm run review:publish -- --snapshot` replays the saved snapshot. Human decisions
 survive imports. Decisions use the existing reviewed copy/paste flow for Linear;
 saving an answer does not independently close issues or post to Slack.
+
+## Prompt-issue autopilot
+
+`AUTOPILOT_MODE=dry-run|live` (Railway). When someone outside the team reports a prompt/form issue in any channel
+the bot is in (minus `AUTOPILOT_EXCLUDE_CHANNELS`), Parcerito:
+
+1. acks the thread and links the Linear issue citing it (moved to In Progress in the current cycle), or creates one;
+2. queues `understand-issue` for the Mac worker in your bot DM (⚙️ claimed, ✅ done, ❌ failed, 🔑 waiting for AWS SSO);
+3. DMs you the question draft (max 5, your a/b/c format, FYI Megan/Abigail/Midge by EHR). Reply in that DM thread
+   with `ok` to post it, `skip` to go straight to the fix, `stop` to drop it, or paste an edited version;
+4. records the reporter's answers; pings them once after a day without answers, then tells you a day later;
+5. 10 quiet minutes after the last answer (or right away with no questions / `skip`), queues the fix on the Mac:
+   `/prod-issue-debug` on Linear's branch (evals repro → prompt fix → check PASS, jest, biome, typecheck), then
+   commit, push, PR in the `pr` format and "@greptile please review." It stops and DMs you on NOT REPRODUCED, a
+   failing check after two tries, or answers that need a ruling;
+6. checks Greptile's score every 5 minutes; below 5/5 it queues a `/pr-code-review` round on the Mac (max 3), at 5/5
+   it DMs you that the PR is ready for review;
+7. once the PR is merged, waits for a successful "Production deploy" of the merge commit or a later main commit
+   (GitHub check runs when GH_TOKEN can read checks, else the #deployment-status messages: invite the bot there),
+   then tells the reporter in the thread "this is fixed and live in prod ✅ …" and moves the Linear issue to Done.
+
+Dry-run never posts in channels, writes to Linear or pushes (the worker blocks git commit/push and gh pr): approving a
+draft only previews it, and `skip` runs the fix up to a green check and leaves the worktree. DM the bot
+`autopilot <slack message link>` to run it on one thread by hand. Job state lives in `/data/prompt-jobs/`.
+
+The Mac worker runs under launchd (`~/Library/LaunchAgents/com.parcerito.autopilot-worker.plist`, log in
+`~/Library/Logs/parcerito-autopilot.log`); `npm run autopilot:worker -- --once` does a single pass.
+Restart it after code changes: `launchctl kickstart -k gui/$(id -u)/com.parcerito.autopilot-worker`.

@@ -57,6 +57,13 @@ const schema = z.object({
   // Linear team whose Triage receives issues created on Dotterino's behalf.
   LINEAR_TEAM_KEY: z.string().default("ENG"),
 
+  // Prompt-issue autopilot: picks up prompt/form issues reported in any channel the bot is in, acks the thread,
+  // links or creates the Linear issue, asks the questions, fixes, opens the PR and closes the loop (see README).
+  // dry-run: nothing is posted to channels, written to Linear or pushed; every step is DMed to you as a preview.
+  AUTOPILOT_MODE: z.enum(["off", "dry-run", "live"]).default("off"),
+  // Channel names (no #) the autopilot ignores, e.g. internal team channels.
+  AUTOPILOT_EXCLUDE_CHANNELS: list,
+
   LIME_REVIEW_API_URL: z.string().url().optional(),
   LIME_REVIEW_INGEST_KEY: z.string().min(32).optional(),
   LIME_REVIEW_TOPICS_FILE: z.string().optional(),

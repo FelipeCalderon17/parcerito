@@ -5,12 +5,15 @@ import path from "node:path";
 import { IssueAcknowledger } from "./agenda/ack.js";
 import { DailyAgenda } from "./agenda/index.js";
 import { parseDecisionsText, parseSync, readTextFiles, withoutSyncBlock } from "./agenda/sync.js";
+import { classify, type ThreadMessage } from "./agenda/ack.js";
 import { Orchestrator } from "./agent.js";
+import { Autopilot } from "./autopilot/index.js";
+import { parsePermalink } from "./autopilot/jobs.js";
 import { saveAttachments, slackFiles, type SlackFile } from "./attachments.js";
+import { freeSpaceIfNeeded } from "./cleanup.js";
 import { loadConfig } from "./config.js";
 import { SessionStore } from "./sessions.js";
 import { chunkMessage, toSlackMrkdwn } from "./slack-format.js";
-import { freeSpaceIfNeeded } from "./cleanup.js";
 import { Workspace } from "./workspace.js";
 
 const config = loadConfig();
@@ -36,7 +39,10 @@ const STOP_WORDS = /^(stop|para|pare|cancel|cancela)[.!]*$/i;
 // "agenda", "agenda bro", "agenda pls"…: short messages that start with the word.
 const AGENDA_COMMAND = /^agenda\b.{0,20}$/i;
 const agenda = new DailyAgenda(config, app.client);
-const acknowledger = new IssueAcknowledger(config, app.client, () => botUserId);
+const autopilot = new Autopilot(config, app.client, () => botUserId);
+const acknowledger = new IssueAcknowledger(config, app.client, () => botUserId, autopilot);
+// "autopilot <slack message link>": run the prompt-issue autopilot on one thread by hand.
+const AUTOPILOT_COMMAND = /^autopilot\s+<?(https:\/\/\S+?)(?:\|[^>]*)?>?\s*$/i;
 
 interface IncomingMessage {
   user: string;
@@ -81,6 +87,11 @@ async function handle(client: WebClient, msg: IncomingMessage): Promise<void> {
     agenda.runNow().catch((error) =>
       reply(`I couldn't build the agenda: \`${error instanceof Error ? error.message : String(error)}\``),
     );
+    return;
+  }
+  const autopilotLink = prompt.match(AUTOPILOT_COMMAND)?.[1];
+  if (autopilotLink) {
+    await runAutopilotByHand(client, autopilotLink, reply);
     return;
   }
   if (!prompt && msg.files.length === 0) {
@@ -187,6 +198,37 @@ async function runInThread(
   }
 }
 
+async function runAutopilotByHand(client: WebClient, link: string, reply: (text: string) => Promise<unknown>) {
+  if (!autopilot.enabled) {
+    await reply("The autopilot is off. Set AUTOPILOT_MODE to dry-run or live first.");
+    return;
+  }
+  const ref = parsePermalink(link);
+  if (!ref) {
+    await reply("That doesn't look like a Slack message link 🤔");
+    return;
+  }
+  try {
+    const info = await client.conversations.info({ channel: ref.channel });
+    const channelName = info.channel?.name ?? ref.channel;
+    const thread = ((await client.conversations.replies({ channel: ref.channel, ts: ref.rootTs, limit: 100 })).messages ??
+      []) as ThreadMessage[];
+    if (thread.length === 0) throw new Error("couldn't read that thread (is the bot in the channel?)");
+    await reply(`Running the autopilot (${config.AUTOPILOT_MODE}) on that thread in #${channelName}…`);
+    const verdict = await classify(config, channelName, thread, config.AGENDA_INTERNAL_USER_IDS);
+    if (verdict.kind !== "prompts_or_forms") {
+      await reply(`Heads up: the classifier says *${verdict.kind}* (${verdict.reason}). Running it anyway since you asked.`);
+    }
+    // By hand always re-runs, even if the thread was picked up before.
+    await autopilot.pickUp(
+      { channel: ref.channel, channelName, rootTs: ref.rootTs, thread, title: verdict.title ?? "", reason: verdict.reason },
+      { force: true },
+    );
+  } catch (error) {
+    await reply(`The autopilot couldn't run: \`${error instanceof Error ? error.message : String(error)}\``);
+  }
+}
+
 const CHANNEL_CONTEXT_MESSAGES = 15;
 
 /**
@@ -253,6 +295,9 @@ app.message(async ({ message, client }) => {
   const isDm = message.channel_type === "im";
   const threadTs = "thread_ts" in message ? message.thread_ts : undefined;
   if (!isDm) {
+    autopilot
+      .onThreadMessage({ channel: message.channel, threadTs, user: message.user, ts: message.ts, text })
+      .catch((error) => console.error("[autopilot] couldn't record an answer", error));
     if (!text.includes(`<@${botUserId}>`)) {
       acknowledger
         .onMessage({ channel: message.channel, user: message.user, ts: message.ts, threadTs })
@@ -260,15 +305,14 @@ app.message(async ({ message, client }) => {
     }
     return;
   }
+  // Felipe's reply under an autopilot question draft: approve, skip, stop or an edited version.
+  if (threadTs && config.ALLOWED_SLACK_USER_IDS.includes(message.user) && (await autopilot.onApprovalReply(threadTs, text))) {
+    return;
+  }
   const files = slackFiles("files" in message ? message.files : undefined);
   await handle(client, { user: message.user, text, channel: message.channel, ts: message.ts, threadTs, files });
 });
 
-const auth = await app.client.auth.test();
-botUserId = auth.user_id ?? "";
-await app.start();
-agenda.start();
-console.log(`⚡ ${config.BOT_NAME} is running as @${auth.user} (Claude: ${config.CLAUDE_MODEL}, Codex: ${config.CODEX_MODEL})`);
 /** Checks the volume at startup and hourly; deletes old thread worktrees only when it's nearly full. */
 function startDiskCleanup(): void {
   let running = false;
@@ -293,4 +337,10 @@ function startDiskCleanup(): void {
   setInterval(run, 60 * 60_000).unref();
 }
 
+const auth = await app.client.auth.test();
+botUserId = auth.user_id ?? "";
+await app.start();
+agenda.start();
+autopilot.start();
 startDiskCleanup();
+console.log(`⚡ ${config.BOT_NAME} is running as @${auth.user} (Claude: ${config.CLAUDE_MODEL}, Codex: ${config.CODEX_MODEL})`);

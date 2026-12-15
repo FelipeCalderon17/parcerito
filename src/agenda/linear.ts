@@ -145,6 +145,15 @@ export class LinearClient {
     return toLinked(data.issueCreate.issue);
   }
 
+  /** Linear's suggested git branch name for the issue (e.g. felipe/eng-4392-absolute-a1255-…). */
+  async branchName(identifier: string): Promise<string | undefined> {
+    const data = await this.gql<{ issue: { branchName: string } | null }>(
+      `query ($id: String!) { issue(id: $id) { branchName } }`,
+      { id: identifier },
+    ).catch(() => ({ issue: null }));
+    return data.issue?.branchName || undefined;
+  }
+
   async comment(identifier: string, body: string): Promise<void> {
     const issue = await this.gql<{ issue: { id: string } }>(`query ($id: String!) { issue(id: $id) { id } }`, {
       id: identifier,
@@ -244,24 +253,84 @@ export class LinearClient {
 
   /** Moves an issue to the team's Todo state, in the active cycle, assigned to the API key's owner. */
   async moveToTodo(identifier: string): Promise<void> {
+    await this.moveTo(identifier, "Todo", todoState);
+  }
+
+  /** Moves an issue to the team's In Progress state, in the active cycle, assigned to the API key's owner. */
+  async moveToInProgress(identifier: string): Promise<void> {
+    await this.moveTo(identifier, "In Progress", inProgressState);
+  }
+
+  /** Moves an issue to the team's Done state (keeps assignee and cycle as they are). */
+  async moveToDone(identifier: string): Promise<void> {
+    const data = await this.gql<{ issue: { id: string; team: { states: { nodes: TeamState[] } } } }>(
+      `query ($id: String!) { issue(id: $id) { id team { states { nodes { id name type } } } } }`,
+      { id: identifier },
+    );
+    const states = data.issue.team.states.nodes;
+    const done = states.find((s) => s.name.toLowerCase() === "done") ?? states.find((s) => s.type === "completed");
+    if (!done) throw new Error(`No Done state on ${identifier}'s team`);
+    await this.mutate(
+      `mutation ($id: String!, $input: IssueUpdateInput!) { issueUpdate(id: $id, input: $input) { success } }`,
+      { id: data.issue.id, input: { stateId: done.id } },
+      { issueUpdate: { success: true } },
+    );
+  }
+
+  private async moveTo(identifier: string, label: string, pick: (states: TeamState[]) => TeamState | undefined) {
     const data = await this.gql<{
       viewer: { id: string };
-      issue: { id: string; team: { states: { nodes: { id: string; name: string; type: string }[] }; activeCycle: { id: string } | null } };
+      issue: { id: string; team: { states: { nodes: TeamState[] }; activeCycle: { id: string } | null } };
     }>(
       `query ($id: String!) { viewer { id } issue(id: $id) { id team { states { nodes { id name type } } activeCycle { id } } } }`,
       { id: identifier },
     );
-    const states = data.issue.team.states.nodes;
-    const todo = states.find((s) => s.name.toLowerCase() === "todo") ?? states.find((s) => s.type === "unstarted");
-    if (!todo) throw new Error(`No Todo state on ${identifier}'s team`);
+    const state = pick(data.issue.team.states.nodes);
+    if (!state) throw new Error(`No ${label} state on ${identifier}'s team`);
     await this.mutate(
       `mutation ($id: String!, $input: IssueUpdateInput!) { issueUpdate(id: $id, input: $input) { success } }`,
       {
         id: data.issue.id,
-        input: { stateId: todo.id, assigneeId: data.viewer.id, ...(data.issue.team.activeCycle ? { cycleId: data.issue.team.activeCycle.id } : {}) },
+        input: { stateId: state.id, assigneeId: data.viewer.id, ...(data.issue.team.activeCycle ? { cycleId: data.issue.team.activeCycle.id } : {}) },
       },
       { issueUpdate: { success: true } },
     );
+  }
+
+  /** Creates an issue already In Progress, in the active cycle, assigned to the API key's owner, labelled parcerito. */
+  async createInProgressIssue(title: string, description: string): Promise<LinkedIssue> {
+    const data = await this.gql<{
+      viewer: { id: string };
+      teams: { nodes: { id: string; states: { nodes: TeamState[] }; activeCycle: { id: string } | null }[] };
+    }>(
+      `query ($key: String!) { viewer { id } teams(filter: { key: { eq: $key } }) { nodes { id states { nodes { id name type } } activeCycle { id } } } }`,
+      { key: this.teamKey },
+    );
+    const team = data.teams.nodes[0];
+    if (!team) throw new Error(`Linear team ${this.teamKey} not found`);
+    const state = inProgressState(team.states.nodes);
+    const labelId = await this.labelId(team.id);
+    const fakeId = `DRY-RUN-${++this.fakeIds}`;
+    const created = await this.mutate<{ issueCreate: { issue: RawIssue } }>(
+      `mutation ($input: IssueCreateInput!) { issueCreate(input: $input) { issue { identifier title url state { name type } } } }`,
+      {
+        input: {
+          teamId: team.id,
+          title,
+          description,
+          assigneeId: data.viewer.id,
+          ...(state ? { stateId: state.id } : {}),
+          ...(team.activeCycle ? { cycleId: team.activeCycle.id } : {}),
+          ...(labelId ? { labelIds: [labelId] } : {}),
+        },
+      },
+      {
+        issueCreate: {
+          issue: { identifier: fakeId, title, url: `https://linear.app/dry-run/${fakeId}`, state: { name: "In Progress", type: "started" } },
+        },
+      },
+    );
+    return toLinked(created.issueCreate.issue);
   }
 
   private teamInfo?: Promise<{ teamId: string; triageStateId?: string }>;
@@ -300,6 +369,17 @@ export class LinearClient {
     return this.label;
   }
 }
+
+interface TeamState {
+  id: string;
+  name: string;
+  type: string;
+}
+
+const todoState = (states: TeamState[]) =>
+  states.find((s) => s.name.toLowerCase() === "todo") ?? states.find((s) => s.type === "unstarted");
+const inProgressState = (states: TeamState[]) =>
+  states.find((s) => s.name.toLowerCase() === "in progress") ?? states.find((s) => s.type === "started");
 
 interface RawIssue {
   identifier: string;
@@ -345,6 +425,13 @@ export function sourceFooter(conversations: Conversation[]): string {
 
 const AGENDA_PREFIX = /^(?:\s*\[Agenda - (\d{4}-\d{2}-\d{2})\]\s*)+/;
 
+/** The title without the `[Agenda - date]` prefix parcerito adds. */
+export const stripAgendaPrefix = (title: string): string => title.replace(AGENDA_PREFIX, "");
+
+/** Whether a comment is one of parcerito's own "Agenda review" comments (any date). */
+export const isAnyReviewComment = (body: string): boolean =>
+  body.includes("parcerito:agenda-review:") || /^\s*#+\s*Agenda review\b/.test(body);
+
 /**
  * `[Agenda - date] title`: replaces any existing agenda prefix (never stacks them) and keeps a newer one, so an
  * older agenda can't move an issue back in time. Other brackets ("[Netsmart] …") stay as they are.
@@ -383,10 +470,3 @@ export function sameRevision(a: string, b: string): boolean {
   const ra = a.match(REVISION)?.[1];
   return Boolean(ra) && ra === b.match(REVISION)?.[1];
 }
-/** The title without the `[Agenda - date]` prefix parcerito adds. */
-export const stripAgendaPrefix = (title: string): string => title.replace(AGENDA_PREFIX, "");
-
-/** Whether a comment is one of parcerito's own "Agenda review" comments (any date). */
-export const isAnyReviewComment = (body: string): boolean =>
-  body.includes("parcerito:agenda-review:") || /^\s*#+\s*Agenda review\b/.test(body);
-
