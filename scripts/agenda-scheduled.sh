@@ -4,6 +4,8 @@
 # full Agenda review comment. If the AWS SSO session has expired it still runs, without the prod evidence (--no-db),
 # because `aws sso login` would wait for a browser forever.
 cd "${0:A:h}/.."
+# Own tunnel port: never reuse a tunnel another session opened on the default 15432 (it can close mid-run).
+export PROD_DB_LOCAL_PORT=15452
 today=$(date +%F)
 echo "=== $(date '+%F %T') scheduled agenda run"
 

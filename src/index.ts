@@ -10,6 +10,7 @@ import { saveAttachments, slackFiles, type SlackFile } from "./attachments.js";
 import { loadConfig } from "./config.js";
 import { SessionStore } from "./sessions.js";
 import { chunkMessage, toSlackMrkdwn } from "./slack-format.js";
+import { freeSpaceIfNeeded } from "./cleanup.js";
 import { Workspace } from "./workspace.js";
 
 const config = loadConfig();
@@ -268,3 +269,28 @@ botUserId = auth.user_id ?? "";
 await app.start();
 agenda.start();
 console.log(`⚡ ${config.BOT_NAME} is running as @${auth.user} (Claude: ${config.CLAUDE_MODEL}, Codex: ${config.CODEX_MODEL})`);
+/** Checks the volume at startup and hourly; deletes old thread worktrees only when it's nearly full. */
+function startDiskCleanup(): void {
+  let running = false;
+  const run = async () => {
+    if (running) return;
+    running = true;
+    try {
+      const result = await freeSpaceIfNeeded({ dataDir: config.DATA_DIR, isActive: (key) => activeRuns.has(key) });
+      if (result.ran) {
+        console.log(
+          `[cleanup] volume nearly full: removed ${result.removedWorktrees.length} worktrees and ` +
+            `${result.removedInstalls.length} node_modules; kept ${result.kept.length} worktrees with local work`,
+        );
+      }
+    } catch (error) {
+      console.error("[cleanup] failed", error);
+    } finally {
+      running = false;
+    }
+  };
+  void run();
+  setInterval(run, 60 * 60_000).unref();
+}
+
+startDiskCleanup();

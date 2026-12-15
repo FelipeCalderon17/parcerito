@@ -327,3 +327,23 @@ test("reviewMarkdown: an umbrella agenda item's visits only show when the issue 
   issue.visits = [];
   assert.ok(reviewMarkdown([agenda, issue], { issueId: "ENG-1", date: "2026-10-29", cards: [{ card }] }).includes("2026-10-01 · Astra"));
 });
+
+test("ownIssue: drops the agenda prefix and parcerito's own Agenda review comments, keeps everything else", async () => {
+  const { ownIssue } = await import("../src/review/gather.js");
+  const issue = ownIssue({
+    identifier: "ENG-1",
+    title: "[Agenda - 2026-10-30] M1830 bathing",
+    url: "u",
+    description: "d",
+    state: { name: "Triage" },
+    comments: {
+      nodes: [
+        { body: "## Agenda review — 2026-10-29\n<!-- parcerito:agenda-review:2026-10-29 -->\n...", createdAt: "2026-10-29", user: null },
+        { body: "More reports of this from Slack:\n…", createdAt: "2026-10-30", user: null },
+        { body: "Megan: code 6 when totally bathed by another person", createdAt: "2026-10-30", user: null },
+      ],
+    },
+  } as never);
+  assert.equal(issue.title, "M1830 bathing");
+  assert.deepEqual(issue.comments.nodes.map((c: { body: string }) => c.body.slice(0, 12)), ["More reports", "Megan: code "]);
+});

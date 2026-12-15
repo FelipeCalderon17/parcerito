@@ -3,6 +3,7 @@
  * for every visit those reports point at, the read-only prod data. Everything is cached as JSON in a cache folder;
  * delete it to refetch, or pass `fresh` to refetch (and re-cache) one item's data.
  */
+import { isAnyReviewComment, stripAgendaPrefix } from "../agenda/linear.js";
 import fs from "node:fs";
 import path from "node:path";
 import { WebClient } from "@slack/web-api";
@@ -50,7 +51,7 @@ export async function cached<T>(cacheDir: string, key: string, load: () => Promi
 
 /** One Linear issue with its description and comments. */
 export async function linearIssue(id: string, cacheDir: string, fresh = false): Promise<LinearIssue> {
-  return cached(cacheDir, `linear-${id}`, async () => {
+  return ownIssue(await cached(cacheDir, `linear-${id}`, async () => {
     const res = await fetch("https://api.linear.app/graphql", {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: process.env.LINEAR_API_KEY! },
@@ -63,7 +64,19 @@ export async function linearIssue(id: string, cacheDir: string, fresh = false): 
     const json = (await res.json()) as { data?: { issue: LinearIssue }; errors?: unknown };
     if (!json.data?.issue) throw new Error(`Linear ${id}: ${JSON.stringify(json.errors)}`);
     return json.data.issue;
-  }, fresh);
+  }, fresh));
+}
+
+/**
+ * The issue as people wrote it: without the `[Agenda - date]` title prefix and parcerito's own Agenda review comments,
+ * which change every day and would otherwise re-classify every issue and feed the bot its own review back.
+ */
+export function ownIssue(issue: LinearIssue): LinearIssue {
+  return {
+    ...issue,
+    title: stripAgendaPrefix(issue.title),
+    comments: { ...issue.comments, nodes: issue.comments.nodes.filter((c) => !isAnyReviewComment(c.body)) },
+  };
 }
 
 /** Stores an issue fetched elsewhere (the feedback-loop list) as its `linearIssue` cache, so this run won't refetch it. */

@@ -2,6 +2,7 @@
  * Linear issues of the prompts & forms feedback loop as review items: the scope query and rule, Megan's clarification
  * data merged onto her issues, and the Needs clarification / Ready to work / Unclassified split.
  */
+import { ownIssue } from "./gather.js";
 import { loadManual, type ManualIndex } from "../manual/lookup.js";
 import { cached, slackRefs } from "./gather.js";
 import { fieldKeys, fieldPredicate, groupOf, manualBlock } from "./items.js";
@@ -68,7 +69,7 @@ export async function loopIssues(referenced: Set<string>, cacheDir: string): Pro
     },
     true,
   );
-  return all.filter((i) => inScope(i, referenced));
+  return all.filter((i) => inScope(i, referenced)).map(ownIssue);
 }
 
 const PLANNED = /^(todo|in progress|in review)$/i;

@@ -383,3 +383,10 @@ export function sameRevision(a: string, b: string): boolean {
   const ra = a.match(REVISION)?.[1];
   return Boolean(ra) && ra === b.match(REVISION)?.[1];
 }
+/** The title without the `[Agenda - date]` prefix parcerito adds. */
+export const stripAgendaPrefix = (title: string): string => title.replace(AGENDA_PREFIX, "");
+
+/** Whether a comment is one of parcerito's own "Agenda review" comments (any date). */
+export const isAnyReviewComment = (body: string): boolean =>
+  body.includes("parcerito:agenda-review:") || /^\s*#+\s*Agenda review\b/.test(body);
+

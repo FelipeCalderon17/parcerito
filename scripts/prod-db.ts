@@ -10,7 +10,9 @@ import { WebClient } from "@slack/web-api";
 const run = promisify(execFile);
 const PROFILE = "limeai-data";
 const REGION = "us-east-1";
-const LOCAL_PORT = 15432;
+// The scheduled agenda run sets its own port (scripts/agenda-scheduled.sh), so it never borrows another session's
+// tunnel that could close mid-run.
+const LOCAL_PORT = Number(process.env.PROD_DB_LOCAL_PORT ?? 15432);
 const DB_HOST = "production-database-postgresql.c0lsqwy6kuu3.us-east-1.rds.amazonaws.com";
 const SECRET_ID = "limeai/production/db-readonly/felipe";
 const PSQL = process.env.PSQL ?? "/opt/homebrew/opt/libpq/bin/psql";
@@ -22,7 +24,7 @@ export type Query = (sql: string) => Promise<string>;
 /** Logs in, opens the tunnel, hands `work` a query function and closes the tunnel when it's done. */
 export async function withProdDb<T>(work: (query: Query) => Promise<T>): Promise<T> {
   await ensureLoggedIn();
-  const closeTunnel = await openTunnel();
+  let closeTunnel = await openTunnel();
   try {
     const { stdout: secret } = await run(
       "aws",
@@ -34,20 +36,24 @@ export async function withProdDb<T>(work: (query: Query) => Promise<T>): Promise
       PGPASSWORD: JSON.parse(secret).password,
       PGOPTIONS: "-c default_transaction_read_only=on",
     };
+    const psql = async (sql: string) =>
+      (
+        await run(
+          PSQL,
+          [`host=localhost port=${LOCAL_PORT} dbname=prod_db user=felipe_readonly sslmode=require`, "-At", "-v", "ON_ERROR_STOP=1", "-c", sql],
+          { env: pgEnv, maxBuffer: 256 * 1024 * 1024 },
+        )
+      ).stdout;
     return await work(async (sql) => {
-      const { stdout } = await run(
-        PSQL,
-        [
-          `host=localhost port=${LOCAL_PORT} dbname=prod_db user=felipe_readonly sslmode=require`,
-          "-At",
-          "-v",
-          "ON_ERROR_STOP=1",
-          "-c",
-          sql,
-        ],
-        { env: pgEnv, maxBuffer: 256 * 1024 * 1024 },
-      );
-      return stdout;
+      try {
+        return await psql(sql);
+      } catch (error) {
+        // The tunnel dropped (SSM session ended, or a borrowed tunnel was closed): reopen it once and retry.
+        if (!/Connection refused|could not connect|server closed the connection/i.test(String((error as Error).message ?? error))) throw error;
+        closeTunnel();
+        closeTunnel = await openTunnel();
+        return psql(sql);
+      }
     });
   } finally {
     closeTunnel();

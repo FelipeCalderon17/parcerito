@@ -103,8 +103,13 @@ export async function cachedIssuePacks(agendaFiles: string[]): Promise<Pack[]> {
 export async function matchSpreadsheet(packs: Pack[], config: Pick<Config, "CLAUDE_MODEL">): Promise<MeganTopic[]> {
   const file = loadTopics(TOPICS_FILE);
   if (!file) return [];
-  await matchTopics(file.topics, packs, { cacheDir: CACHE, config });
-  fs.writeFileSync(TOPICS_FILE, JSON.stringify(file, null, 2));
+  try {
+    await matchTopics(file.topics, packs, { cacheDir: CACHE, config });
+    fs.writeFileSync(TOPICS_FILE, JSON.stringify(file, null, 2));
+  } catch (error) {
+    // The 10-21 spreadsheet is extra context; a failed match must never stop the daily run (it keeps the saved matches).
+    console.warn(`spreadsheet matching skipped: ${error instanceof Error ? error.message : error}`);
+  }
   return file.topics;
 }
 
@@ -249,7 +254,10 @@ export async function buildHub({
   for (const { item, notes } of withNotes) explainManual(item, notes, briefs.get(item.id));
   console.log(`docs briefs: ${briefs.size}/${withNotes.filter((e) => e.notes.length || e.agency).length} (${withNotes.filter((e) => e.agency).length} with agency prefs)`);
 
-  const duplicates = await flagDuplicates(config, packs, newest);
+  const duplicates = await flagDuplicates(config, packs, newest).catch((error): DuplicatePair[] => {
+    console.warn(`duplicate check skipped: ${error instanceof Error ? error.message : error}`);
+    return [];
+  });
 
   const file = path.join(OUT, "index.html");
   fs.writeFileSync(file, renderHub(packs, newest, cards, from, topics));

@@ -163,7 +163,7 @@ DM `agenda`).
 
 
 **Weekday schedule (local).** `scripts/agenda-scheduled.sh` runs `npm run agenda -- --no-open` at 10:10 on weekdays via a
-launchd agent (`~/Library/LaunchAgents/com.parcerito.agenda.plist`, log in `~/Desktop/Lime/review-hub/scheduled.log`).
+launchd agent (`~/Library/LaunchAgents/com.parcerito.agenda.plist`, log in `~/Library/Logs/parcerito-agenda.log` (not on Desktop: macOS blocks background jobs from writing there)).
 It waits up to 30 min for today's agenda in the DM; if the AWS SSO session has expired it runs with `--no-db`
 (triage only, no prod evidence). Log in to AWS before 10 to get the full review.
 
