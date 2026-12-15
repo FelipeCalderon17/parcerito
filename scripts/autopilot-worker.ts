@@ -241,8 +241,11 @@ async function threadFor(request: JobRequest, dir: string): Promise<string> {
 const PROD_ONCE = `Prod: pull the task once with the skill's pull-task.sh (it writes under $PROD_PULLS_DIR, which is this job's
 folder) and read those files afterwards. Check that folder first: an earlier step may have pulled it already. Save
 the output of any ad-hoc prod query there and reuse it instead of running it again. Prod connections are shared and
-queued, so keep queries few. Use the skill's scripts as they are: never set PROD_DB_SLOT_HELD, call lockf on the
-slot files, or hold more than one slot (evals.sh repro needs one). If a query fails, read the error before retrying,
+queued, so keep queries few. Use the skill's scripts as they are: never set PROD_DB_SLOT_HELD or PROD_DB_SLOTS_ALL,
+and never call lockf on the slot files yourself. evals.sh repro/check/suggest wait on their own until they hold all of
+the Mac's prod connections ("prod-slot: waiting for all 3…"): that wait is normal and can take 30 minutes or more while
+other sessions finish. Run them in the background, check their output every few minutes, and keep waiting. Never stop
+or report blocked just because prod is busy; you have up to 3 hours. If a query fails, read the error before retrying,
 and never retry in a loop more than 3 times. Don't name shell variables HOME, PATH or USER.`;
 
 const SHIP_RULES = (live: boolean) =>
