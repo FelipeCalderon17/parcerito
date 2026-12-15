@@ -7,6 +7,7 @@ import { DailyAgenda } from "./agenda/index.js";
 import { parseDecisionsText, parseSync, readTextFiles, withoutSyncBlock } from "./agenda/sync.js";
 import { classify, type ThreadMessage } from "./agenda/ack.js";
 import { Orchestrator } from "./agent.js";
+import { startDashboard } from "./autopilot/dashboard.js";
 import { Autopilot } from "./autopilot/index.js";
 import { autopilotSince, parsePermalink } from "./autopilot/jobs.js";
 import { saveAttachments, slackFiles, type SlackFile } from "./attachments.js";
@@ -353,5 +354,20 @@ botUserId = auth.user_id ?? "";
 await app.start();
 agenda.start();
 autopilot.start();
+if (config.DASHBOARD_TOKEN) {
+  const names = new Map<string, string>();
+  startDashboard({
+    port: config.PORT,
+    token: config.DASHBOARD_TOKEN,
+    jobs: autopilot.jobs,
+    reporterNames: async (ids) => {
+      for (const id of ids.filter((id) => !names.has(id))) {
+        const info = await app.client.users.info({ user: id }).catch(() => null);
+        names.set(id, info?.user?.real_name || info?.user?.name || "reporter");
+      }
+      return names;
+    },
+  });
+}
 startDiskCleanup();
 console.log(`⚡ ${config.BOT_NAME} is running as @${auth.user} (Claude: ${config.CLAUDE_MODEL}, Codex: ${config.CODEX_MODEL})`);

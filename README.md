@@ -254,6 +254,10 @@ Reply `live` in a job's DM thread (or list its key, `<channel id>-<thread ts>`, 
 that job live while the rest stays in dry-run: it acks the thread, links or creates the real Linear issue, then posts
 the approved questions or reruns a blocked fix. Job state lives in `/data/prompt-jobs/`.
 
+**Board.** With `DASHBOARD_TOKEN` set (24+ characters), parcerito serves a board of every autopilot job on `PORT`:
+columns from triage to live in prod, with links to the Slack thread, the Linear issue and the PR. Open it once as
+`https://<railway domain>/?key=<DASHBOARD_TOKEN>`; a cookie keeps you signed in for 90 days.
+
 The Mac worker runs under launchd (`~/Library/LaunchAgents/com.parcerito.autopilot-worker.plist`, log in
 `~/Library/Logs/parcerito-autopilot.log`); `npm run autopilot:worker -- --once` does a single pass.
 Restart it after code changes: `launchctl kickstart -k gui/$(id -u)/com.parcerito.autopilot-worker`.

@@ -67,6 +67,9 @@ const schema = z.object({
   AUTOPILOT_LIVE_JOBS: list,
   // Live job keys whose question drafts Felipe approved outside Slack: posted at startup.
   AUTOPILOT_APPROVED_JOBS: list,
+  // The autopilot board (src/autopilot/dashboard.ts): served on PORT when the token is set.
+  DASHBOARD_TOKEN: z.string().min(24).optional(),
+  PORT: z.coerce.number().default(8080),
 
   LIME_REVIEW_API_URL: z.string().url().optional(),
   LIME_REVIEW_INGEST_KEY: z.string().min(32).optional(),

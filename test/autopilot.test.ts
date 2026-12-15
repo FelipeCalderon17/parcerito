@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { describe, it, test } from "node:test";
 import { answersSettled, deployVerdict, fixContext, inParallel, parseDeployMessages, latestGreptileVerdict, parsePrUrl, pickIssue, reminderDue, reporterOf } from "../src/autopilot/index.js";
+import { ago, renderBoard } from "../src/autopilot/dashboard.js";
 import { FYI_BY_EHR, greptileScore, renderQuestions } from "../src/autopilot/questions.js";
 import { autopilotSince, ehrFromChannel, JobStore, parsePermalink, type PromptJob } from "../src/autopilot/jobs.js";
 
@@ -209,4 +210,48 @@ test("renderQuestions: the suggestion's reason reads as part of the sentence", (
     {},
   );
   assert.match(text, /because this matches your charts/);
+});
+
+describe("dashboard", () => {
+  const job = (over: Partial<PromptJob>): PromptJob => ({
+    key: "C1-1.1",
+    channel: "C1",
+    channelName: "absolute-netsmart",
+    rootTs: "1.1",
+    permalink: "https://slack.test/p1",
+    title: "Caregiver <boxes> unchecked",
+    reason: "",
+    mode: "live",
+    state: "queued_fix",
+    createdAt: "2026-12-15T10:00:00Z",
+    updatedAt: "2026-12-15T10:00:00Z",
+    log: [],
+    ...over,
+  });
+  const now = Date.parse("2026-12-15T12:00:00Z");
+
+  it("puts each job in its column, escapes titles and hides dry-run Linear placeholders", () => {
+    const html = renderBoard(
+      [job({}), job({ key: "C1-2.2", state: "awaiting_approval", mode: "dry-run", linear: { identifier: "DRY-RUN-1", url: "https://linear.app/dry-run/DRY-RUN-1", action: "created" } })],
+      new Map(),
+      now,
+    );
+    assert.ok(html.includes("Caregiver &lt;boxes&gt; unchecked"));
+    assert.ok(!html.includes("<boxes>"));
+    assert.ok(!html.includes("DRY-RUN-1"));
+    assert.ok(html.includes("Needs your ok"));
+    assert.ok(html.includes("Fixing on your Mac"));
+  });
+
+  it("drops finished jobs after two weeks but keeps active ones", () => {
+    const old = "2026-11-01T00:00:00Z";
+    const html = renderBoard([job({ state: "closed", updatedAt: old, title: "old done" }), job({ key: "k2", updatedAt: old, title: "old active" })], new Map(), now);
+    assert.ok(!html.includes("old done"));
+    assert.ok(html.includes("old active"));
+  });
+
+  it("says how long ago", () => {
+    assert.equal(ago("2026-12-15T11:30:00Z", now), "30m ago");
+    assert.equal(ago("2026-12-13T12:00:00Z", now), "2d ago");
+  });
 });
