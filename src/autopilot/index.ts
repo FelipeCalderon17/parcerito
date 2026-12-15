@@ -210,14 +210,26 @@ export class Autopilot {
     return this.isDry(job) && job.linear?.action === "created" ? undefined : job.linear?.identifier;
   }
 
-  /** Sends the jobs listed in AUTOPILOT_LIVE_JOBS live at startup (once each). */
+  /**
+   * At startup: sends the jobs in AUTOPILOT_LIVE_JOBS live, then posts the drafts Felipe approved outside Slack
+   * (AUTOPILOT_APPROVED_JOBS, for live jobs still awaiting approval). Each happens once: the job's state moves on.
+   */
   private async promoteConfiguredJobs(): Promise<void> {
+    const sayFor = (job: PromptJob) => (message: string) => this.tellFelipe(message, job.approvalTs ?? job.noticeTs ?? job.requestTs);
     for (const key of this.config.AUTOPILOT_LIVE_JOBS) {
       const job = this.jobs.get(key);
       if (!job || job.mode === "live") continue;
-      await this.goLive(job, (message) => this.tellFelipe(message, job.approvalTs ?? job.noticeTs ?? job.requestTs)).catch((error) =>
-        console.error(`[autopilot] couldn't send ${key} live`, error),
-      );
+      await this.goLive(job, sayFor(job)).catch((error) => console.error(`[autopilot] couldn't send ${key} live`, error));
+    }
+    for (const key of this.config.AUTOPILOT_APPROVED_JOBS) {
+      const job = this.jobs.get(key);
+      if (!job || this.isDry(job) || job.state !== "awaiting_approval" || !job.questionsText) continue;
+      try {
+        await this.postQuestions(job, job.questionsText, false);
+        await sayFor(job)(`Posted ✅ <${job.permalink}|in the thread> (approved outside Slack). I'll ping them if there's no answer in a day.`);
+      } catch (error) {
+        console.error(`[autopilot] couldn't post the approved questions for ${key}`, error);
+      }
     }
   }
 
