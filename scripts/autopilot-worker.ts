@@ -36,6 +36,7 @@ const WORK_DIR = path.join(LIME_DIR, "UTILS/autopilot");
 const POLL_MS = 60_000;
 const STEP_TIMEOUT_MS = { understand: 60 * 60_000, fix: 3 * 60 * 60_000, greptile: 90 * 60_000 } as const;
 const once = process.argv.includes("--once");
+const CONCURRENCY = Math.max(1, Number(process.env.AUTOPILOT_WORKER_CONCURRENCY ?? 3));
 const run = promisify(execFile);
 
 const log = (line: string) => console.log(`${new Date().toISOString()} ${line}`);
@@ -50,7 +51,7 @@ interface DmMessage {
 async function main(): Promise<void> {
   const recipient = config.AGENDA_RECIPIENT_ID ?? config.ALLOWED_SLACK_USER_IDS[0]!;
   const dm = (await slack.conversations.open({ users: recipient })).channel!.id!;
-  log(`autopilot worker up, watching DM ${dm}`);
+  log(`autopilot worker up, watching DM ${dm}, up to ${CONCURRENCY} jobs at a time`);
   do {
     try {
       await pass(dm);
@@ -61,11 +62,28 @@ async function main(): Promise<void> {
   } while (!once);
 }
 
+/** Requests being worked on right now, by DM message ts. */
+const running = new Map<string, Promise<void>>();
+
 async function pass(dm: string): Promise<void> {
-  const history = await slack.conversations.history({ channel: dm, limit: 100, include_all_metadata: true });
-  const requests = ((history.messages ?? []) as DmMessage[])
+  // Requests from the last two weeks; older ones are stale.
+  const messages: DmMessage[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await slack.conversations.history({
+      channel: dm,
+      oldest: String(Date.now() / 1000 - 14 * 24 * 3600),
+      limit: 200,
+      include_all_metadata: true,
+      cursor,
+    });
+    messages.push(...((page.messages ?? []) as DmMessage[]));
+    cursor = page.response_metadata?.next_cursor || undefined;
+  } while (cursor);
+  const requests = messages
     .filter((m) => m.metadata?.event_type === JOB_EVENT)
     .filter((m) => !m.reactions?.some((r) => ["white_check_mark", "x"].includes(r.name)))
+    .filter((m) => !running.has(m.ts))
     .reverse(); // oldest first
   if (requests.length === 0) return;
 
@@ -81,10 +99,19 @@ async function pass(dm: string): Promise<void> {
     return;
   }
 
-  // One step at a time: it opens prod tunnels and a backend worktree.
-  const request = requests[0]!;
+  // Several at a time: each job has its own worktree, the prod tunnel is shared and evals check needs no database.
+  for (const request of requests.slice(0, Math.max(0, CONCURRENCY - running.size))) {
+    const work = runRequest(dm, request)
+      .catch((error) => log(`${request.ts} couldn't report its result: ${error instanceof Error ? error.message : String(error)}`))
+      .finally(() => running.delete(request.ts));
+    running.set(request.ts, work);
+  }
+  if (once) await Promise.all(running.values());
+}
+
+async function runRequest(dm: string, request: DmMessage): Promise<void> {
   const payload = request.metadata!.event_payload as unknown as JobRequest;
-  log(`claiming ${payload.step} for ${payload.key} (${payload.linear ?? "no Linear issue"})`);
+  log(`claiming ${payload.step} for ${payload.key} (${payload.linear ?? "no Linear issue"}), ${running.size} running`);
   await react(dm, request.ts, "gear");
   let result: JobResult;
   try {

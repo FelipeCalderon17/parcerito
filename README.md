@@ -242,7 +242,10 @@ the bot is in (minus `AUTOPILOT_EXCLUDE_CHANNELS`), Parcerito:
 
 Dry-run never posts in channels, writes to Linear or pushes (the worker blocks git commit/push and gh pr): approving a
 draft only previews it, and `skip` runs the fix up to a green check and leaves the worktree. DM the bot
-`autopilot <slack message link>` to run it on one thread by hand. Job state lives in `/data/prompt-jobs/`.
+`autopilot <slack message link>` to run it on one thread by hand, or `autopilot today` / `autopilot since 2026-12-14`
+to pick up every prompt issue reported in that window. `skip` (or `fix`) under a draft also works after `ok`: it
+starts the fix from a dry-run preview, or in live without waiting for the answers. The Mac worker runs up to
+`AUTOPILOT_WORKER_CONCURRENCY` (default 3) jobs at a time. Job state lives in `/data/prompt-jobs/`.
 
 The Mac worker runs under launchd (`~/Library/LaunchAgents/com.parcerito.autopilot-worker.plist`, log in
 `~/Library/Logs/parcerito-autopilot.log`); `npm run autopilot:worker -- --once` does a single pass.

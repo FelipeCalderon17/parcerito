@@ -3,9 +3,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { answersSettled, deployVerdict, fixContext, parseDeployMessages, latestGreptileVerdict, parsePrUrl, pickIssue, reminderDue, reporterOf } from "../src/autopilot/index.js";
+import { answersSettled, deployVerdict, fixContext, inParallel, parseDeployMessages, latestGreptileVerdict, parsePrUrl, pickIssue, reminderDue, reporterOf } from "../src/autopilot/index.js";
 import { FYI_BY_EHR, greptileScore, renderQuestions } from "../src/autopilot/questions.js";
-import { ehrFromChannel, JobStore, parsePermalink, type PromptJob } from "../src/autopilot/jobs.js";
+import { autopilotSince, ehrFromChannel, JobStore, parsePermalink, type PromptJob } from "../src/autopilot/jobs.js";
 
 test("parsePermalink: a root message and a reply inside a thread", () => {
   assert.deepEqual(parsePermalink("https://lime.slack.com/archives/C0C73DGECR0/p1797338865552309"), {
@@ -179,4 +179,34 @@ test("parseDeployMessages: reads the deploy-status workflow's Slack messages", (
   assert.equal(parseDeployMessages([msg(":x: Production deploy failed (Failed) (backend): x")])[0]?.conclusion, "failure");
   assert.deepEqual(parseDeployMessages([msg(":warning: Production deploy status is unknown (workflow failure); check the pipeline (backend): x")]), []);
   assert.equal(deployVerdict([{ sha, status: "completed", conclusion: "superseded" }], sha, 60_000), "pending");
+});
+
+test("autopilotSince: today and a given day, at midnight Bogotá time", () => {
+  const now = new Date("2026-12-15T15:00:00Z");
+  assert.equal(autopilotSince("autopilot today", "America/Bogota", now)?.toISOString(), "2026-12-15T05:00:00.000Z");
+  assert.equal(autopilotSince("autopilot since 2026-12-14", "America/Bogota", now)?.toISOString(), "2026-12-14T05:00:00.000Z");
+  assert.equal(autopilotSince("autopilot https://x", "America/Bogota", now), undefined);
+});
+
+test("inParallel: runs every item, never more than the limit at once", async () => {
+  let active = 0;
+  let peak = 0;
+  const done: number[] = [];
+  await inParallel([1, 2, 3, 4, 5, 6, 7], 3, async (n) => {
+    active += 1;
+    peak = Math.max(peak, active);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    done.push(n);
+    active -= 1;
+  });
+  assert.equal(peak, 3);
+  assert.deepEqual(done.sort(), [1, 2, 3, 4, 5, 6, 7]);
+});
+
+test("renderQuestions: the suggestion's reason reads as part of the sentence", () => {
+  const text = renderQuestions(
+    { topic: "t", summary: "", questions: [{ text: "q", options: [{ text: "a", suggested: true, reason: "This matches your charts" }, { text: "b", suggested: false, reason: "OASIS says so" }] }] },
+    {},
+  );
+  assert.match(text, /because this matches your charts/);
 });

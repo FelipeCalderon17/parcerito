@@ -1,5 +1,5 @@
 import type { WebClient } from "@slack/web-api";
-import type { ThreadMessage } from "../agenda/ack.js";
+import { classify, type ThreadMessage } from "../agenda/ack.js";
 import { type LinkedIssue, LinearClient } from "../agenda/linear.js";
 import type { Config } from "../config.js";
 import { ehrFromChannel, JobStore, type PromptJob } from "./jobs.js";
@@ -27,13 +27,16 @@ const ANSWER_QUIET_MS = 10 * 60_000;
 const GREPTILE_POLL_MS = 5 * 60_000;
 const MAX_GREPTILE_ROUNDS = 3;
 const PR_POLL_MS = 5 * 60_000;
+const BACKFILL_CONCURRENCY = 4;
 /** The backend's deploy-status workflow posts this check run on every main commit (ENG-3400). */
 const DEPLOY_CHECK = "Production deploy";
 const DEPLOY_WARN_MS = 3 * 60 * 60_000;
 const DEPLOY_CHANNEL = "deployment-status";
 export const FIXED_TEXT = "this is fixed and live in prod ✅ If you see any issue related to it, let us know here.";
 const APPROVE_WORDS = /^(ok|okay|approve|approved|yes|si|sí|dale|go|post( it)?)[.!👍 ]*$/i;
-const SKIP_WORDS = /^(skip|no questions|sin preguntas)[.! ]*$/i;
+const SKIP_WORDS = /^(skip|fix|no questions|sin preguntas)[.! ]*$/i;
+/** States where `skip`/`fix` still starts the fix: a dry-run preview, or live questions waiting on answers. */
+const FIXABLE_LATER = ["questions_previewed", "questions_posted", "answered"];
 const STOP_WORDS = /^(stop|drop|para|cancel)[.! ]*$/i;
 const CLOSED_STATES = new Set(["completed", "canceled", "duplicate"]);
 const NOT_STARTED_STATES = new Set(["triage", "backlog", "unstarted"]);
@@ -188,6 +191,66 @@ export class Autopilot {
     return this.dryRun && job.linear?.action === "created" ? undefined : job.linear?.identifier;
   }
 
+  /**
+   * Picks up every prompt issue reported since `since` in the watched channels: threads started in that window,
+   * triaged in parallel. Threads that already have a job are skipped; the classifier drops resolved ones.
+   */
+  async backfill(since: Date, report: (text: string) => Promise<unknown>): Promise<void> {
+    const channels: { id: string; name: string }[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await this.client.users.conversations({ types: "public_channel,private_channel", exclude_archived: true, limit: 200, cursor });
+      for (const c of page.channels ?? []) if (c.id && c.name && this.watches(c.name)) channels.push({ id: c.id, name: c.name });
+      cursor = page.response_metadata?.next_cursor || undefined;
+    } while (cursor);
+
+    const roots: { channel: string; channelName: string; ts: string }[] = [];
+    for (const channel of channels) {
+      let page: string | undefined;
+      do {
+        const history = await this.client.conversations.history({ channel: channel.id, oldest: String(since.getTime() / 1000), limit: 200, cursor: page });
+        for (const m of history.messages ?? []) {
+          // Reports come from the service team; the team's own and bots' messages aren't reports.
+          if (!m.ts || !m.user || m.bot_id || m.subtype || this.teamIds.includes(m.user)) continue;
+          if (this.jobs.get(`${channel.id}-${m.ts}`)) continue;
+          roots.push({ channel: channel.id, channelName: channel.name, ts: m.ts });
+        }
+        page = history.response_metadata?.next_cursor || undefined;
+      } while (page);
+    }
+    await report(`🔎 Checking ${roots.length} new thread(s) in ${channels.length} channel(s) since ${since.toISOString()}…`);
+
+    const picked: PromptJob[] = [];
+    let skipped = 0;
+    let failed = 0;
+    await inParallel(roots, BACKFILL_CONCURRENCY, async (root) => {
+      try {
+        const thread = ((await this.client.conversations.replies({ channel: root.channel, ts: root.ts, limit: 100 })).messages ??
+          []) as ThreadMessage[];
+        const verdict = await classify(this.config, root.channelName, thread, this.config.AGENDA_INTERNAL_USER_IDS);
+        if (verdict.kind !== "prompts_or_forms") {
+          skipped += 1;
+          return;
+        }
+        picked.push(
+          await this.pickUp({ channel: root.channel, channelName: root.channelName, rootTs: root.ts, thread, title: verdict.title ?? "", reason: verdict.reason }),
+        );
+      } catch (error) {
+        failed += 1;
+        console.error(`[autopilot] backfill ${root.channel}-${root.ts} failed`, error);
+      }
+    });
+    await report(
+      [
+        `✅ Backfill done: picked up ${picked.length} prompt issue(s), skipped ${skipped} other message(s)${failed ? `, ${failed} failed (see logs)` : ""}.`,
+        ...picked.map((j) => `• ${this.ref(j)}: ${j.title}`),
+        picked.length ? "Their understand-issue runs are queued for your Mac (several at a time)." : "",
+      ]
+        .filter(Boolean)
+        .join("\n"),
+    );
+  }
+
   /** Hands a step to the Mac worker: a DM message it finds by its metadata and answers in the thread. */
   private async queueStep(job: PromptJob, step: Step, extra: Partial<JobRequest> = {}): Promise<void> {
     const request: JobRequest = {
@@ -286,10 +349,20 @@ export class Autopilot {
     const say = (message: string) => this.tellFelipe(message, threadTs);
     const answer = text.trim();
     if (job.state !== "awaiting_approval") {
-      if (STOP_WORDS.test(answer) && ["questions_posted", "answered"].includes(job.state)) {
+      if (STOP_WORDS.test(answer) && FIXABLE_LATER.includes(job.state)) {
         job.state = "stopped";
         this.jobs.save(job, "stopped by Felipe");
         await say("Stopped 🛑 No fix for this one.");
+      } else if (SKIP_WORDS.test(answer) && FIXABLE_LATER.includes(job.state)) {
+        const answered = Boolean(job.answers?.length);
+        // Without answers, the fix works from understand-issue's suggested options.
+        if (!answered) job.questionsText = undefined;
+        await say(
+          answered
+            ? "Starting the fix now with the answers so far."
+            : "Starting the fix with my suggested answers as the working assumptions.",
+        );
+        await this.queueFix(job, answered ? "fix forced by Felipe" : "questions skipped by Felipe");
       } else {
         await say(`This one is already past approval (${job.state}).`);
       }
@@ -301,6 +374,7 @@ export class Autopilot {
       await say("Stopped 🛑 I won't touch this thread again.");
     } else if (SKIP_WORDS.test(answer)) {
       job.questionsText = undefined;
+      job.answers = undefined;
       await say("Skipped the questions. Starting the fix with my suggested answers as the working assumptions.");
       await this.queueFix(job, "questions skipped by Felipe");
     } else {
@@ -727,4 +801,13 @@ export function parseDeployMessages(messages: unknown[]): DeployRun[] {
     const conclusion = /succeeded/.test(text) ? "success" : /superseded/.test(text) ? "superseded" : /failed/.test(text) ? "failure" : undefined;
     return conclusion ? [{ sha, status: "completed", conclusion }] : [];
   });
+}
+
+/** Runs `work` over `items`, at most `limit` at a time. */
+export async function inParallel<T>(items: T[], limit: number, work: (item: T) => Promise<void>): Promise<void> {
+  let next = 0;
+  const lanes = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) await work(items[next++]!);
+  });
+  await Promise.all(lanes);
 }

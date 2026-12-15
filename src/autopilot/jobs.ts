@@ -131,3 +131,19 @@ export function parsePermalink(link: string): { channel: string; rootTs: string;
   const messageTs = `${match[2]}.${match[3]}`;
   return { channel: match[1]!, rootTs: match[4] ?? messageTs, messageTs };
 }
+
+/**
+ * "autopilot today" → midnight today in `timeZone`; "autopilot since 2026-12-14" → that midnight. Else undefined.
+ */
+export function autopilotSince(text: string, timeZone: string, now = new Date()): Date | undefined {
+  const match = text.trim().match(/^autopilot\s+(today|hoy|since\s+(\d{4}-\d{2}-\d{2}))\s*$/i);
+  if (!match) return undefined;
+  const day = match[2] ?? now.toLocaleDateString("en-CA", { timeZone });
+  // The zone's UTC offset that day, e.g. "GMT-05:00".
+  const noon = new Date(`${day}T12:00:00Z`);
+  const offset = new Intl.DateTimeFormat("en-US", { timeZone, timeZoneName: "longOffset" })
+    .formatToParts(noon)
+    .find((p) => p.type === "timeZoneName")!
+    .value.replace("GMT", "");
+  return new Date(`${day}T00:00:00${offset || "Z"}`);
+}

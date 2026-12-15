@@ -36,7 +36,8 @@ export function renderQuestions(u: Understanding, opts: { reporterId?: string; e
   u.questions.slice(0, MAX_QUESTIONS).forEach((q, i) => {
     lines.push(`${i + 1}. ${q.text.trim()}`);
     q.options.forEach((o, j) => {
-      const mark = o.suggested ? ` ← my suggestion${o.reason ? `, because ${o.reason.trim()}` : ""}` : "";
+      const reason = o.reason?.trim().replace(/^\p{Lu}(?!\p{Lu})/u, (c) => c.toLowerCase());
+      const mark = o.suggested ? ` ← my suggestion${reason ? `, because ${reason}` : ""}` : "";
       lines.push(`${LETTERS[j]}) ${o.text.trim()}${mark}`);
     });
     lines.push("");

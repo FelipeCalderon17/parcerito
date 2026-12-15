@@ -8,7 +8,7 @@ import { parseDecisionsText, parseSync, readTextFiles, withoutSyncBlock } from "
 import { classify, type ThreadMessage } from "./agenda/ack.js";
 import { Orchestrator } from "./agent.js";
 import { Autopilot } from "./autopilot/index.js";
-import { parsePermalink } from "./autopilot/jobs.js";
+import { autopilotSince, parsePermalink } from "./autopilot/jobs.js";
 import { saveAttachments, slackFiles, type SlackFile } from "./attachments.js";
 import { freeSpaceIfNeeded } from "./cleanup.js";
 import { loadConfig } from "./config.js";
@@ -87,6 +87,17 @@ async function handle(client: WebClient, msg: IncomingMessage): Promise<void> {
     agenda.runNow().catch((error) =>
       reply(`I couldn't build the agenda: \`${error instanceof Error ? error.message : String(error)}\``),
     );
+    return;
+  }
+  const backfillSince = autopilotSince(prompt, config.AGENDA_TIMEZONE);
+  if (backfillSince) {
+    if (!autopilot.enabled) {
+      await reply("The autopilot is off. Set AUTOPILOT_MODE to dry-run or live first.");
+      return;
+    }
+    autopilot
+      .backfill(backfillSince, reply)
+      .catch((error) => reply(`The backfill failed: \`${error instanceof Error ? error.message : String(error)}\``));
     return;
   }
   const autopilotLink = prompt.match(AUTOPILOT_COMMAND)?.[1];
