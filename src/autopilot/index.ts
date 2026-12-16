@@ -3,7 +3,7 @@ import { classify, type ThreadMessage } from "../agenda/ack.js";
 import { type LinkedIssue, LinearClient } from "../agenda/linear.js";
 import type { Config } from "../config.js";
 import { chunkMessage } from "../slack-format.js";
-import { ehrFromChannel, JobStore, type PromptJob } from "./jobs.js";
+import { ehrFromChannel, type JobState, JobStore, type PromptJob } from "./jobs.js";
 import {
   type FixOutcome,
   type GreptileOutcome,
@@ -72,6 +72,8 @@ export class Autopilot {
 
   private timer?: NodeJS.Timeout;
   private ticking = false;
+  /** Felipe's GitHub login (the GH_TOKEN owner), read once. */
+  private ghLogin?: string;
 
   /** Polls the Mac worker's results and sends reminders, once a minute. */
   start(): void {
@@ -91,7 +93,8 @@ export class Autopilot {
           else if (job.state === "questions_posted") await this.remind(job);
           else if (job.state === "answered" && answersSettled(job, Date.now())) await this.queueFix(job, "answered");
           if (job.state === "pr_open") await this.pollGreptile(job);
-          if (["pr_open", "ready_for_review", "greptile_blocked"].includes(job.state)) await this.pollMerge(job);
+          if (["pr_open", "ready_for_review"].includes(job.state)) await this.pollReviews(job);
+          if (["pr_open", "ready_for_review", "greptile_blocked", "review_blocked"].includes(job.state)) await this.pollMerge(job);
           else if (job.state === "merged") await this.pollDeploy(job);
         } catch (error) {
           console.error(`[autopilot] ${job.key} tick failed`, error);
@@ -357,6 +360,7 @@ export class Autopilot {
     const what = {
       understand: `understand-issue on ${this.ref(job)}`,
       fix: `the fix (prod-issue-debug → evals → PR) on ${this.ref(job)}`,
+      review: `/pr-code-review on the reviewer's comments (${request.reviewers ?? "reviewer"}) on <${job.pr?.url}|the PR> for ${this.ref(job)}`,
       greptile: `Greptile round ${job.greptile?.rounds ?? 1} (${request.greptileScore ?? "?"}/5) on <${job.pr?.url}|the PR> for ${this.ref(job)}`,
     }[step];
     const res = await this.client.chat.postMessage({
@@ -426,7 +430,8 @@ export class Autopilot {
     const result = (await res.json()) as JobResult;
     const step = job.state.replace("queued_", "") as Step;
     if (!result.ok) {
-      job.state = step === "understand" ? "failed" : step === "fix" ? "fix_blocked" : "greptile_blocked";
+      job.state =
+        step === "understand" ? "failed" : step === "fix" ? "fix_blocked" : step === "review" ? "review_blocked" : "greptile_blocked";
       job.error = result.error;
       this.jobs.save(job, `${step} failed: ${result.error}`);
       job.noticeTs = await this.notify(
@@ -438,6 +443,7 @@ export class Autopilot {
     }
     if ("understanding" in result) await this.onUnderstood(job, result.understanding);
     else if ("fix" in result) await this.onFixed(job, result.fix);
+    else if ("review" in result) await this.onReviewHandled(job, result.review);
     else await this.onGreptileHandled(job, result.greptile, stepQueuedAt(job));
   }
 
@@ -559,6 +565,9 @@ export class Autopilot {
       await say("Running another Greptile round 🔁");
       job.greptile = { ...(job.greptile ?? { requestedAt: new Date().toISOString() }), rounds: (job.greptile?.rounds ?? 0) + 1 };
       await this.queueStep(job, "greptile", { prUrl: job.pr.url, worktree: job.fix?.worktree, greptileScore: job.greptile.score });
+    } else if (job.state === "review_blocked" && job.pr) {
+      await say("Answering the reviewer again 🔁");
+      await this.queueReview(job, job.review?.resumeState ?? "pr_open", "the reviewer");
     } else {
       await say(`Nothing to retry: it's at *${job.state.replaceAll("_", " ")}*.`);
     }
@@ -721,6 +730,73 @@ export class Autopilot {
       await this.queueCleanup(job);
       await this.tellFelipe(`🚫 <${pr.url}|The PR> for ${this.ref(job)} was closed without merging. I'm leaving the thread and Linear as they are.`);
     }
+  }
+
+  /**
+   * Every 5 minutes on an open PR: unresolved review feedback from a person (not a bot, not Felipe) newer than the last
+   * round queues /pr-code-review on the Mac, which fixes or answers it and pushes.
+   */
+  private async pollReviews(job: PromptJob): Promise<void> {
+    const pr = job.pr;
+    if (!pr) return;
+    const r = (job.review ??= { rounds: 0 });
+    if (r.polledAt && Date.now() - Date.parse(r.polledAt) < PR_POLL_MS) return;
+    r.polledAt = new Date().toISOString();
+    this.jobs.save(job);
+    const me = (this.ghLogin ??= (await this.github<{ login: string }>("user")).login);
+    const feedback = pendingReviewFeedback(await this.reviewData(pr.repo, pr.number), me);
+    if (!feedback || (r.handledAt && feedback.latestAt <= r.handledAt)) return;
+    await this.queueReview(job, job.state, feedback.reviewers.join(", "));
+  }
+
+  private async queueReview(job: PromptJob, resumeState: JobState, reviewers: string): Promise<void> {
+    const r = (job.review ??= { rounds: 0 });
+    r.rounds += 1;
+    r.resumeState = resumeState;
+    await this.queueStep(job, "review", { prUrl: job.pr?.url, worktree: job.fix?.worktree, reviewers });
+    r.handledAt = stepQueuedAt(job);
+    this.jobs.save(job);
+  }
+
+  private async onReviewHandled(job: PromptJob, result: GreptileOutcome): Promise<void> {
+    const r = (job.review ??= { rounds: 1 });
+    if (result.outcome === "blocked") {
+      job.state = "review_blocked";
+      this.jobs.save(job, "review round blocked");
+      job.noticeTs = await this.notify(
+        `⚠️ The reviewer's comments on <${job.pr?.url}|the PR> need you: ${this.ref(job)}. Reply \`retry\` here to run another round.`,
+        result.summary,
+      );
+      this.jobs.save(job);
+      return;
+    }
+    // The round pushed and asked Greptile again, so the job goes back to waiting on its score.
+    job.state = "pr_open";
+    job.greptile = { ...(job.greptile ?? { rounds: 1 }), requestedAt: stepQueuedAt(job), polledAt: undefined };
+    this.jobs.save(job, `review round ${r.rounds} done`);
+    await this.notify(`💬 Answered the reviewer on <${job.pr?.url}|the PR>: ${this.ref(job)}`, result.summary);
+  }
+
+  /** Unresolved review threads and review bodies on the PR, with who wrote each comment and when. */
+  private async reviewData(repo: string, number: number): Promise<ReviewData> {
+    const [owner, name] = repo.split("/");
+    const res = await fetch("https://api.github.com/graphql", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${this.config.GH_TOKEN}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        query: `query ($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) {
+          pullRequest(number: $number) {
+            reviewThreads(first: 100) { nodes { isResolved comments(first: 50) { nodes { author { login __typename } createdAt } } } }
+            reviews(last: 50) { nodes { author { login __typename } state body submittedAt } }
+          } } }`,
+        variables: { owner, name, number },
+      }),
+    });
+    if (!res.ok) throw new Error(`GitHub GraphQL: HTTP ${res.status}`);
+    const data = (await res.json()) as { data?: { repository?: { pullRequest?: ReviewData } } };
+    const pull = data.data?.repository?.pullRequest;
+    if (!pull) throw new Error("GitHub GraphQL: no pull request in the answer");
+    return pull;
   }
 
   /**
@@ -962,6 +1038,40 @@ export function fixContext(job: PromptJob): string {
 export function parsePrUrl(url: string): { url: string; repo: string; number: number } | undefined {
   const match = url.match(/github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)/);
   return match ? { url, repo: match[1]!, number: Number(match[2]) } : undefined;
+}
+
+interface ReviewAuthor {
+  login: string;
+  __typename: string;
+}
+
+export interface ReviewData {
+  reviewThreads: { nodes: { isResolved: boolean; comments: { nodes: { author: ReviewAuthor | null; createdAt: string }[] } }[] };
+  reviews: { nodes: { author: ReviewAuthor | null; state: string; body: string; submittedAt: string | null }[] };
+}
+
+const isPerson = (a: ReviewAuthor | null, me: string): a is ReviewAuthor =>
+  Boolean(a) && a!.__typename === "User" && a!.login !== me && !/bot|greptile|linear/i.test(a!.login);
+
+/**
+ * What a person (not a bot, not Felipe) asked for and nobody answered yet: unresolved threads whose last comment is
+ * theirs, plus CHANGES_REQUESTED or commented review bodies. Greptile has its own rounds.
+ */
+export function pendingReviewFeedback(data: ReviewData, me: string): { reviewers: string[]; latestAt: string } | undefined {
+  const items: { login: string; at: string }[] = [];
+  for (const thread of data.reviewThreads.nodes) {
+    const last = thread.comments.nodes.at(-1);
+    if (!thread.isResolved && last && isPerson(last.author, me)) items.push({ login: last.author.login, at: last.createdAt });
+  }
+  for (const review of data.reviews.nodes) {
+    const asks = review.state === "CHANGES_REQUESTED" || (review.state === "COMMENTED" && review.body.trim() !== "");
+    if (asks && review.submittedAt && isPerson(review.author, me)) items.push({ login: review.author.login, at: review.submittedAt });
+  }
+  if (items.length === 0) return undefined;
+  return {
+    reviewers: [...new Set(items.map((i) => `@${i.login}`))],
+    latestAt: items.map((i) => i.at).sort().at(-1)!,
+  };
 }
 
 /** The Linear id in a Linear branch name ("felipe/eng-4420-some-title" → "ENG-4420"), if there is one. */

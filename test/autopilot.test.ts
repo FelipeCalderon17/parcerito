@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it, test } from "node:test";
-import { answersSettled, deployVerdict, fixContext, inParallel, parseDeployMessages, latestGreptileVerdict, parsePrUrl, stepQueuedAt, linearIdFromBranch, pickIssue, reminderDue, reporterOf } from "../src/autopilot/index.js";
+import { answersSettled, deployVerdict, fixContext, inParallel, parseDeployMessages, latestGreptileVerdict, parsePrUrl, stepQueuedAt, linearIdFromBranch, pendingReviewFeedback, pickIssue, reminderDue, reporterOf } from "../src/autopilot/index.js";
 import { ago, renderBoard, stateLabel } from "../src/autopilot/dashboard.js";
 import { FYI_BY_EHR, greptileScore, renderQuestions } from "../src/autopilot/questions.js";
 import { autopilotSince, ehrFromChannel, JobStore, parsePermalink, type PromptJob } from "../src/autopilot/jobs.js";
@@ -274,4 +274,26 @@ test("stepQueuedAt reads the queue message's Slack ts", () => {
 test("linearIdFromBranch reads the Linear id from a Linear branch", () => {
   assert.equal(linearIdFromBranch("felipe/eng-4420-astra-pta-visit"), "ENG-4420");
   assert.equal(linearIdFromBranch("autopilot/pta-assessment-narrative-na"), undefined);
+});
+
+test("pendingReviewFeedback counts a person's unanswered comments, not bots or Felipe's replies", () => {
+  const user = (login: string) => ({ login, __typename: "User" });
+  const data = {
+    reviewThreads: {
+      nodes: [
+        { isResolved: false, comments: { nodes: [{ author: user("nico"), createdAt: "2026-12-16T10:00:00Z" }] } },
+        { isResolved: false, comments: { nodes: [{ author: user("nico"), createdAt: "2026-12-16T09:00:00Z" }, { author: user("me"), createdAt: "2026-12-16T09:30:00Z" }] } },
+        { isResolved: true, comments: { nodes: [{ author: user("nico"), createdAt: "2026-12-16T11:00:00Z" }] } },
+        { isResolved: false, comments: { nodes: [{ author: { login: "greptile-apps", __typename: "Bot" }, createdAt: "2026-12-16T12:00:00Z" }] } },
+      ],
+    },
+    reviews: {
+      nodes: [
+        { author: user("carvares"), state: "APPROVED", body: "", submittedAt: "2026-12-16T13:00:00Z" },
+        { author: user("carvares"), state: "CHANGES_REQUESTED", body: "fix the cite", submittedAt: "2026-12-16T10:30:00Z" },
+      ],
+    },
+  };
+  assert.deepEqual(pendingReviewFeedback(data, "me"), { reviewers: ["@nico", "@carvares"], latestAt: "2026-12-16T10:30:00Z" });
+  assert.equal(pendingReviewFeedback({ reviewThreads: { nodes: [] }, reviews: { nodes: [] } }, "me"), undefined);
 });

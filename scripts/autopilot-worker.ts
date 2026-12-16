@@ -35,7 +35,7 @@ const slack = new WebClient(config.SLACK_BOT_TOKEN);
 const LIME_DIR = process.env.AUTOPILOT_LIME_DIR ?? path.join(os.homedir(), "Desktop/Lime");
 const WORK_DIR = path.join(LIME_DIR, "UTILS/autopilot");
 const POLL_MS = 60_000;
-const STEP_TIMEOUT_MS = { understand: 2 * 60 * 60_000, fix: 3 * 60 * 60_000, greptile: 90 * 60_000 } as const;
+const STEP_TIMEOUT_MS = { understand: 2 * 60 * 60_000, fix: 3 * 60 * 60_000, greptile: 90 * 60_000, review: 90 * 60_000 } as const;
 const once = process.argv.includes("--once");
 // Jobs run in parallel; only their prod queries queue. felipe_readonly allows 3 prod connections, and the skill's
 // prod-psql.sh / evals.sh repro wait for one of the Mac's 3 slots (prod-slot.sh) instead of failing.
@@ -126,6 +126,8 @@ async function runRequest(dm: string, request: DmMessage): Promise<void> {
         ? { ok: true, step: "fix", fix: await fix(payload) }
         : payload.step === "greptile"
           ? { ok: true, step: "greptile", greptile: await greptile(payload) }
+          : payload.step === "review"
+            ? { ok: true, step: "review", review: await review(payload) }
           : { ok: true, step: "understand", understanding: await understand(payload) };
   } catch (error) {
     result = { ok: false, error: error instanceof Error ? error.message : String(error) };
@@ -309,6 +311,25 @@ ${SHIP_RULES(true)}
 After pushing, rebase on origin/main if GitHub shows the PR behind or conflicting, then comment "@greptile please review."
 Stop with outcome blocked (and say why) when a comment needs a clinical ruling, a product decision, or a change much
 bigger than the PR.
+
+Return outcome (pushed | blocked) and a short summary of what you changed or answered.`;
+  return runAgent<GreptileOutcome>(request, prompt, GREPTILE_SCHEMA);
+}
+
+/** One reviewer round: /pr-code-review handles a person's unresolved comments on the PR, then pushes. */
+async function review(request: JobRequest): Promise<GreptileOutcome> {
+  const prompt = `/pr-code-review ${request.prUrl}
+
+Unattended run for parcerito's prompt-issue autopilot. This is my own PR (Felipe's), so take the Author Response route:
+${request.reviewers ?? "a reviewer"} left comments that nobody answered yet. Work in the existing worktree
+${request.worktree ?? `for branch ${request.branch}`}. Handle every unresolved thread and review body from people (not
+bots; Greptile has its own rounds). Fix what's right with the smallest change and reply "done <sha>"; for what's wrong,
+reply once with the evidence. Leave the reviewer's threads unresolved. If you change a prompt, re-run \`evals.sh check\`
+with the final text and update the PR's Evidence.
+${SHIP_RULES(true)}
+After pushing, rebase on origin/main if GitHub shows the PR behind or conflicting, then comment "@greptile please review."
+Stop with outcome blocked (and say why) when a comment needs a clinical ruling, a product decision, or a change much
+bigger than the PR; answer nothing on the PR in that case.
 
 Return outcome (pushed | blocked) and a short summary of what you changed or answered.`;
   return runAgent<GreptileOutcome>(request, prompt, GREPTILE_SCHEMA);

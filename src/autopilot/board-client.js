@@ -36,7 +36,7 @@ function open(key){
   if(ask&&!dry){acts.push(["ok","Post questions","primary"],["edit","Post my edit",""],["skip","Skip questions, start fix",""]);}
   if(ask&&dry) acts.push(["ok","Preview (dry run)",""],["skip","Skip questions",""]);
   if(["questions_previewed","questions_posted","answered"].includes(j.state)) acts.push(["skip","Start the fix now",""]);
-  if(["fix_blocked","fix_previewed","greptile_blocked","failed"].includes(j.state)) acts.push(["retry","Retry",dry?"":"primary"]);
+  if(["fix_blocked","fix_previewed","greptile_blocked","review_blocked","failed"].includes(j.state)) acts.push(["retry","Retry",dry?"":"primary"]);
   if(!["closed","stopped","pr_closed","merged"].includes(j.state)) acts.push(["stop","Stop","danger"]);
   panel.innerHTML=`<div class="p-head"><button class="p-close" aria-label="Close">×</button>
 <div class="meta"><span>#${h(j.channelName)}</span>${dry?'<span class="dry">dry run</span>':""}<a href="${h(j.permalink)}" target="_blank" rel="noopener">Thread ↗</a></div>

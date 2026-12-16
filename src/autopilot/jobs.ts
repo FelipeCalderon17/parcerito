@@ -26,6 +26,8 @@ export type JobState =
   | "pr_open"
   | "queued_greptile"
   | "greptile_blocked"
+  | "queued_review"
+  | "review_blocked"
   | "ready_for_review"
   | "merged"
   | "pr_closed"
@@ -79,6 +81,8 @@ export interface PromptJob {
     /** Set once Felipe was told the deploy failed or can't be seen, so he's told once. */
     deployWarnedAt?: string;
   };
+  /** Reviewer feedback rounds: feedback newer than handledAt queues a /pr-code-review round on the Mac. */
+  review?: { rounds: number; handledAt?: string; polledAt?: string; resumeState?: JobState };
   greptile?: { rounds: number; requestedAt: string; score?: number; scoredAt?: string; polledAt?: string };
   createdAt: string;
   updatedAt: string;

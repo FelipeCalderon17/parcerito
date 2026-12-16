@@ -86,7 +86,7 @@ export const UNDERSTANDING_SCHEMA = {
 export const JOB_EVENT = "parcerito_autopilot_job";
 export const RESULT_FILE = "autopilot-result.json";
 
-export type Step = "understand" | "fix" | "greptile";
+export type Step = "understand" | "fix" | "greptile" | "review";
 /** Worker requests: the job steps plus "cleanup", which deletes a finished job's local prod data and has no result. */
 export type WorkerStep = Step | "cleanup";
 
@@ -107,6 +107,8 @@ export interface JobRequest {
   prUrl?: string;
   worktree?: string;
   greptileScore?: number;
+  /** Who left the unresolved review feedback (review step). */
+  reviewers?: string;
 }
 
 export interface FixOutcome {
@@ -133,6 +135,7 @@ export type JobResult =
   | { ok: true; step?: "understand"; understanding: Understanding }
   | { ok: true; step: "fix"; fix: FixOutcome }
   | { ok: true; step: "greptile"; greptile: GreptileOutcome }
+  | { ok: true; step: "review"; review: GreptileOutcome }
   | { ok: false; error: string };
 
 export const FIX_SCHEMA = {
