@@ -10,7 +10,6 @@ import {
   FEEDBACK_EVENT,
   FEEDBACK_FILE,
   type FeedbackItem,
-  feedbackHeadline,
   type FixOutcome,
   ownerTags,
   type GreptileOutcome,
@@ -905,11 +904,9 @@ export class Autopilot {
   /** The fix is live: tell the reporter in the thread, move the Linear issue to Done, tell Felipe. */
   private async closeLoop(job: PromptJob): Promise<void> {
     // A merged fix is real, so the loop closes for real in dry run too: the reporter hears it and Linear moves to Done.
-    const text =
-      job.feedback && !job.rootTs
-        ? `${this.tags(job)}${feedbackHeadline(job.feedback.items)}: ${FIXED_TEXT}`
-        : `${this.tags(job)}${FIXED_TEXT}`;
-    await this.client.chat.postMessage({ channel: job.channel, thread_ts: job.rootTs || undefined, text });
+    // Feedback jobs post only when they opened a thread for questions; otherwise nobody in Slack is waiting on them.
+    const told = Boolean(job.rootTs);
+    if (told) await this.client.chat.postMessage({ channel: job.channel, thread_ts: job.rootTs, text: `${this.tags(job)}${FIXED_TEXT}` });
     const notes: string[] = [];
     const linear = this.realLinear(job);
     if (linear && this.config.LINEAR_API_KEY) {
@@ -918,10 +915,11 @@ export class Autopilot {
         .catch((error) => notes.push(`⚠️ Couldn't move ${linear} to Done: ${error instanceof Error ? error.message : String(error)}`));
     }
     job.state = "closed";
-    this.jobs.save(job, "live in prod, reporter told, Linear Done");
+    this.jobs.save(job, told ? "live in prod, reporter told, Linear Done" : "live in prod, Linear Done");
     await this.queueCleanup(job);
+    const did = [told && "Told the reporter", linear && `moved ${linear} to Done`].filter(Boolean).join(" and ");
     await this.tellFelipe(
-      [`🎉 <${job.pr?.url}|The fix> for ${this.ref(job)} is live in prod. Told the reporter${linear ? ` and moved ${linear} to Done` : ""}.`, ...notes].join("\n"),
+      [`🎉 <${job.pr?.url}|The fix> for ${this.ref(job)} is live in prod.${did ? ` ${did.charAt(0).toUpperCase()}${did.slice(1)}.` : ""}`, ...notes].join("\n"),
     );
   }
 
