@@ -886,26 +886,21 @@ export class Autopilot {
 
   /** The fix is live: tell the reporter in the thread, move the Linear issue to Done, tell Felipe. */
   private async closeLoop(job: PromptJob): Promise<void> {
+    // A merged fix is real, so the loop closes for real in dry run too: the reporter hears it and Linear moves to Done.
     const text = `${job.reporterId ? `<@${job.reporterId}> ` : ""}${FIXED_TEXT}`;
-    const preview: string[] = [];
-    if (this.isDry(job)) preview.push(`Would reply in the thread: “${text}”`);
-    else await this.client.chat.postMessage({ channel: job.channel, thread_ts: job.rootTs, text });
+    await this.client.chat.postMessage({ channel: job.channel, thread_ts: job.rootTs, text });
+    const notes: string[] = [];
     const linear = this.realLinear(job);
     if (linear && this.config.LINEAR_API_KEY) {
-      await new LinearClient(this.config.LINEAR_API_KEY, this.config.LINEAR_TEAM_KEY, {
-        dryRun: this.isDry(job),
-        log: (line) => preview.push(`Would ${line.replace("[linear dry-run] ", "run Linear ")}`),
-      })
+      await new LinearClient(this.config.LINEAR_API_KEY, this.config.LINEAR_TEAM_KEY)
         .moveToDone(linear)
-        .catch((error) => preview.push(`⚠️ Couldn't move ${linear} to Done: ${error instanceof Error ? error.message : String(error)}`));
+        .catch((error) => notes.push(`⚠️ Couldn't move ${linear} to Done: ${error instanceof Error ? error.message : String(error)}`));
     }
     job.state = "closed";
     this.jobs.save(job, "live in prod, reporter told, Linear Done");
     await this.queueCleanup(job);
     await this.tellFelipe(
-      [`🎉 <${job.pr?.url}|The fix> for ${this.ref(job)} is live in prod. ${this.isDry(job) ? "" : "Told the reporter and moved Linear to Done."}`, ...preview.map((l) => `• ${l}`)]
-        .filter(Boolean)
-        .join("\n"),
+      [`🎉 <${job.pr?.url}|The fix> for ${this.ref(job)} is live in prod. Told the reporter${linear ? ` and moved ${linear} to Done` : ""}.`, ...notes].join("\n"),
     );
   }
 
