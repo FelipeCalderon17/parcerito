@@ -297,3 +297,11 @@ test("pendingReviewFeedback counts a person's unanswered comments, not bots or F
   assert.deepEqual(pendingReviewFeedback(data, "me"), { reviewers: ["@nico", "@carvares"], latestAt: "2026-12-16T10:30:00Z" });
   assert.equal(pendingReviewFeedback({ reviewThreads: { nodes: [] }, reviews: { nodes: [] } }, "me"), undefined);
 });
+
+test("pendingReviewFeedback: an approval's body counts unless it's a bare approval", () => {
+  const user = (login: string) => ({ login, __typename: "User" });
+  const review = (body: string) => ({ reviewThreads: { nodes: [] }, reviews: { nodes: [{ author: user("carvares"), state: "APPROVED", body, submittedAt: "2026-12-16T17:20:09Z" }] } });
+  assert.equal(pendingReviewFeedback(review("Approved."), "me"), undefined);
+  assert.equal(pendingReviewFeedback(review("LGTM 👍"), "me"), undefined);
+  assert.deepEqual(pendingReviewFeedback(review("Approved, but rename the helper."), "me")?.reviewers, ["@carvares"]);
+});

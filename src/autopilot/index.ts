@@ -1225,7 +1225,12 @@ export function pendingReviewFeedback(data: ReviewData, me: string): { reviewers
     if (!thread.isResolved && last && isPerson(last.author, me)) items.push({ login: last.author.login, at: last.createdAt });
   }
   for (const review of data.reviews.nodes) {
-    const asks = review.state === "CHANGES_REQUESTED" || (review.state === "COMMENTED" && review.body.trim() !== "");
+    // An approval can still carry a request in its body; a bare "Approved." / "LGTM" doesn't.
+    const body = review.body.trim();
+    const asks =
+      review.state === "CHANGES_REQUESTED" ||
+      (review.state === "COMMENTED" && body !== "") ||
+      (review.state === "APPROVED" && body !== "" && !/^(approved|lgtm|looks good( to me)?|ship it)[.!👍 ]*$/i.test(body));
     if (asks && review.submittedAt && isPerson(review.author, me)) items.push({ login: review.author.login, at: review.submittedAt });
   }
   if (items.length === 0) return undefined;
