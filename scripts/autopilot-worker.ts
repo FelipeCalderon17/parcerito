@@ -35,7 +35,7 @@ const slack = new WebClient(config.SLACK_BOT_TOKEN);
 const LIME_DIR = process.env.AUTOPILOT_LIME_DIR ?? path.join(os.homedir(), "Desktop/Lime");
 const WORK_DIR = path.join(LIME_DIR, "UTILS/autopilot");
 const POLL_MS = 60_000;
-const STEP_TIMEOUT_MS = { understand: 60 * 60_000, fix: 3 * 60 * 60_000, greptile: 90 * 60_000 } as const;
+const STEP_TIMEOUT_MS = { understand: 2 * 60 * 60_000, fix: 3 * 60 * 60_000, greptile: 90 * 60_000 } as const;
 const once = process.argv.includes("--once");
 // Jobs run in parallel; only their prod queries queue. felipe_readonly allows 3 prod connections, and the skill's
 // prod-psql.sh / evals.sh repro wait for one of the Mac's 3 slots (prod-slot.sh) instead of failing.
