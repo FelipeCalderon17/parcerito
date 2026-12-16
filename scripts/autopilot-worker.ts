@@ -28,6 +28,7 @@ import {
   type JobResult,
   type Step,
   RESULT_FILE,
+  CONTEXT_FILE,
   UNDERSTANDING_SCHEMA,
   type Understanding,
 } from "../src/autopilot/questions.js";
@@ -135,6 +136,7 @@ async function runRequest(dm: string, request: DmMessage): Promise<void> {
   await react(dm, request.ts, "gear");
   let result: JobResult;
   try {
+    if (payload.contextInThread) payload.context = await contextFor(dm, request.ts);
     result =
       payload.step === "fix"
         ? { ok: true, step: "fix", fix: await fix(payload) }
@@ -156,6 +158,21 @@ async function runRequest(dm: string, request: DmMessage): Promise<void> {
   await slack.reactions.remove({ channel: dm, timestamp: request.ts, name: "gear" }).catch(() => {});
   await react(dm, request.ts, result.ok ? "white_check_mark" : "x");
   log(`${payload.key} ${payload.step}: ${result.ok ? headline(result) : `failed: ${result.error}`}`);
+}
+
+/** The fix step's context from CONTEXT_FILE in the request's thread; Railway uploads it right after the request. */
+async function contextFor(dm: string, ts: string): Promise<string> {
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const replies = await slack.conversations.replies({ channel: dm, ts, limit: 50 });
+    const file = (replies.messages ?? []).flatMap((m) => (m.files ?? []) as { name?: string; url_private_download?: string }[]).find((f) => f.name === CONTEXT_FILE);
+    if (file?.url_private_download) {
+      const res = await fetch(file.url_private_download, { headers: { Authorization: `Bearer ${config.SLACK_BOT_TOKEN}` } });
+      if (!res.ok) throw new Error(`couldn't download ${CONTEXT_FILE} (HTTP ${res.status})`);
+      return await res.text();
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10_000));
+  }
+  throw new Error(`${CONTEXT_FILE} never showed up in the request's thread`);
 }
 
 function headline(result: Exclude<JobResult, { ok: false }>): string {

@@ -18,6 +18,7 @@ import {
   type JobRequest,
   type JobResult,
   RESULT_FILE,
+  CONTEXT_FILE,
   renderQuestions,
   type Step,
   type Understanding,
@@ -280,7 +281,7 @@ export class Autopilot {
     if (job.state === "questions_previewed" && job.questionsText) {
       await this.postQuestions(job, job.questionsText, false);
       await say(`🛠️ Live: ${linear}. Posted the questions <${job.permalink}|in the thread>; I'll ping them if there's no answer in a day.`);
-    } else if (job.state === "fix_blocked" || job.state === "fix_previewed") {
+    } else if (job.state === "fix_blocked" || job.state === "fix_previewed" || job.state === "ready_to_fix" || (job.state === "queued_fix" && !job.startedAt)) {
       await say(`🛠️ Live: ${linear}. Running the fix again; it waits for a free prod connection on your Mac.`);
       await this.queueFix(job, "sent live by Felipe");
     } else if (job.state === "awaiting_approval") {
@@ -372,12 +373,23 @@ export class Autopilot {
       review: `/pr-code-review on the reviewer's comments (${request.reviewers ?? "reviewer"}) on <${job.pr?.url}|the PR> for ${this.ref(job)}`,
       greptile: `Greptile round ${job.greptile?.rounds ?? 1} (${request.greptileScore ?? "?"}/5) on <${job.pr?.url}|the PR> for ${this.ref(job)}`,
     }[step];
+    // Slack silently drops metadata that is too large, and the worker only sees requests with metadata: the
+    // context (answers, findings) goes in the thread as a file instead.
+    const { context, ...payload } = request;
+    const dm = await this.dm();
     const res = await this.client.chat.postMessage({
-      channel: await this.dm(),
+      channel: dm,
       text: `⏳ Queued for your Mac: ${what}`,
-      metadata: { event_type: JOB_EVENT, event_payload: request as unknown as Record<string, string> },
+      metadata: { event_type: JOB_EVENT, event_payload: { ...payload, ...(context ? { contextInThread: true } : {}) } as unknown as Record<string, string> },
       unfurl_links: false,
     });
+    if (context) await this.client.files.uploadV2({ channel_id: dm, thread_ts: res.ts!, filename: CONTEXT_FILE, content: context });
+    const posted = await this.client.conversations.history({ channel: dm, latest: res.ts, inclusive: true, limit: 1, include_all_metadata: true });
+    if (!posted.messages?.[0]?.metadata) {
+      const error = `Slack dropped the ${step} request's metadata, so your Mac can't see it`;
+      await this.notify(`⚠️ Couldn't queue ${what}.`, error);
+      throw new Error(error);
+    }
     job.requestTs = res.ts;
     job.startedAt = undefined;
     job.state = `queued_${step}`;
@@ -568,7 +580,7 @@ export class Autopilot {
     if (job.state === "failed" && !job.understanding) {
       await say("Running understand-issue again 🔁");
       await this.queueStep(job, "understand");
-    } else if (job.state === "fix_blocked" || job.state === "fix_previewed") {
+    } else if (job.state === "fix_blocked" || job.state === "fix_previewed" || job.state === "ready_to_fix" || (job.state === "queued_fix" && !job.startedAt)) {
       await say("Running the fix again 🔁");
       await this.queueFix(job, "retried by Felipe");
     } else if (job.state === "greptile_blocked" && job.pr) {

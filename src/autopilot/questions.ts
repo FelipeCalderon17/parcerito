@@ -149,6 +149,8 @@ export const UNDERSTANDING_SCHEMA = {
 /** The DM message that hands a step to the Mac worker; the worker answers in its thread with RESULT_FILE. */
 export const JOB_EVENT = "parcerito_autopilot_job";
 export const RESULT_FILE = "autopilot-result.json";
+/** The fix step's context, as a file in the request's thread: Slack drops message metadata that is too large. */
+export const CONTEXT_FILE = "autopilot-context.txt";
 /** The DM message the Mac worker posts with new form review feedback (FEEDBACK_FILE in it); Railway turns it into jobs. */
 export const FEEDBACK_EVENT = "parcerito_feedback_batch";
 export const FEEDBACK_FILE = "feedback-batch.json";
@@ -170,6 +172,8 @@ export interface JobRequest {
   branch?: string;
   /** What understand-issue found, the questions posted and the reporter's answers (fix step). */
   context?: string;
+  /** The context is in CONTEXT_FILE in the request's thread, not in the metadata. */
+  contextInThread?: boolean;
   /** The open PR and its worktree (greptile step). */
   prUrl?: string;
   worktree?: string;
