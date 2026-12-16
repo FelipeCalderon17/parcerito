@@ -249,6 +249,7 @@ ${thread}
 When you're done, return:
 - topic: a short topic for the question message's opening line ("on the <topic>:").
 - summary: what is asked, what Lime does today and what needs to be done, in a few short sentences for Felipe.
+- brief: the summary in at most 6 short lines, plain words, for the board.
 - fields: the form fields the issue is about, as form.key and field.key from prod (for example axxess_soc_rn and
   lime.primary_caregiver_...). Empty when it isn't about specific fields.
 - questions: only what must be answered before a fix, at most 5. ${
@@ -405,6 +406,8 @@ ruling nobody gave (blocked).
 Return:
 - outcome: pr_opened (live, PR open, Greptile asked) | ready_no_pr (dry run, all green) | not_reproduced | check_failed | blocked
 - summary: what was wrong, the fix, and its reach, in a few sentences for Felipe
+- brief: the summary in at most 6 short lines, plain words, for the board
+- why: only when it stopped, why in one short sentence (at most 15 words)
 - evidence: the eval proof (x of 5 → y of 5 per visit and role, Needs review / Other fields / Filled fields), tests, typecheck
 - prUrl, branch, worktree when you have them`;
   return runAgent<FixOutcome>(request, prompt, FIX_SCHEMA);
@@ -424,7 +427,8 @@ After pushing, rebase on origin/main if GitHub shows the PR behind or conflictin
 Stop with outcome blocked (and say why) when a comment needs a clinical ruling, a product decision, or a change much
 bigger than the PR.
 
-Return outcome (pushed | blocked) and a short summary of what you changed or answered.`;
+Return outcome (pushed | blocked), a short summary of what you changed or answered, and when blocked, why in one
+short sentence (at most 15 words).`;
   return runAgent<GreptileOutcome>(request, prompt, GREPTILE_SCHEMA);
 }
 
@@ -443,7 +447,8 @@ After pushing, rebase on origin/main if GitHub shows the PR behind or conflictin
 Stop with outcome blocked (and say why) when a comment needs a clinical ruling, a product decision, or a change much
 bigger than the PR; answer nothing on the PR in that case.
 
-Return outcome (pushed | blocked) and a short summary of what you changed or answered.`;
+Return outcome (pushed | blocked), a short summary of what you changed or answered, and when blocked, why in one
+short sentence (at most 15 words).`;
   return runAgent<GreptileOutcome>(request, prompt, GREPTILE_SCHEMA);
 }
 

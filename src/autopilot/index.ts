@@ -4,7 +4,7 @@ import { type LinkedIssue, LinearClient } from "../agenda/linear.js";
 import type { Config } from "../config.js";
 import { chunkMessage } from "../slack-format.js";
 import { nextFeedbackJob, planFeedback } from "./feedback.js";
-import { ehrFromChannel, type JobState, JobStore, type PromptJob } from "./jobs.js";
+import { ehrFromChannel, type JobState, JobStore, type PromptJob, STOPPED_WHY } from "./jobs.js";
 import {
   chartUrl,
   FEEDBACK_EVENT,
@@ -577,6 +577,7 @@ export class Autopilot {
   /** Runs the failed or stopped step again. */
   private async retry(job: PromptJob, say: (message: string) => Promise<unknown>): Promise<void> {
     job.error = undefined;
+    job.blocked = undefined;
     if (job.state === "failed" && !job.understanding) {
       await say("Running understand-issue again 🔁");
       await this.queueStep(job, "understand");
@@ -640,7 +641,8 @@ export class Autopilot {
   }
 
   private async onFixed(job: PromptJob, fix: FixOutcome): Promise<void> {
-    job.fix = { summary: fix.summary, evidence: fix.evidence, worktree: fix.worktree };
+    job.fix = { summary: fix.summary, brief: fix.brief, evidence: fix.evidence, worktree: fix.worktree };
+    job.blocked = undefined;
     if (fix.branch) job.branch = fix.branch;
     const pr = fix.prUrl ? parsePrUrl(fix.prUrl) : undefined;
     if (fix.outcome === "pr_opened" && pr) {
@@ -663,6 +665,7 @@ export class Autopilot {
       return;
     }
     job.state = "fix_blocked";
+    job.blocked = fix.why ?? STOPPED_WHY[fix.outcome];
     this.jobs.save(job, `fix stopped: ${fix.outcome}`);
     job.noticeTs = await this.notify(
       `🛑 Fix stopped (${fix.outcome.replaceAll("_", " ")}): ${this.ref(job)}. Reply \`retry\` in this thread to run it again.`,
@@ -695,6 +698,7 @@ export class Autopilot {
       await this.tellFelipe(`✅ Greptile 5/5 on <${job.pr.url}|the PR> for ${this.ref(job)}. Ready for Nico's review.`);
     } else if (g.rounds >= MAX_GREPTILE_ROUNDS) {
       job.state = "greptile_blocked";
+      job.blocked = `Greptile is still ${verdict.score}/5 after ${g.rounds} rounds.`;
       this.jobs.save(job, `greptile ${verdict.score}/5 after ${g.rounds} rounds`);
       job.noticeTs = await this.notify(
         `⚠️ Greptile still ${verdict.score}/5 after ${g.rounds} rounds on <${job.pr.url}|the PR>: ${this.ref(job)}. Reply \`retry\` here for one more round.`,
@@ -709,6 +713,7 @@ export class Autopilot {
   private async onGreptileHandled(job: PromptJob, result: GreptileOutcome, at: string): Promise<void> {
     if (result.outcome === "blocked" || !job.greptile) {
       job.state = "greptile_blocked";
+      job.blocked = result.why ?? "Greptile's comments need your call.";
       this.jobs.save(job, "greptile round blocked");
       job.noticeTs = await this.notify(
         `⚠️ Greptile round needs you on <${job.pr?.url}|the PR>: ${this.ref(job)}. Reply \`retry\` here to run another round.`,
@@ -791,6 +796,7 @@ export class Autopilot {
     const r = (job.review ??= { rounds: 1 });
     if (result.outcome === "blocked") {
       job.state = "review_blocked";
+      job.blocked = result.why ?? "The reviewer's comments need your call.";
       this.jobs.save(job, "review round blocked");
       job.noticeTs = await this.notify(
         `⚠️ The reviewer's comments on <${job.pr?.url}|the PR> need you: ${this.ref(job)}. Reply \`retry\` here to run another round.`,

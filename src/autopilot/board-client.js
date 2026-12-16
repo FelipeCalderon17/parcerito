@@ -27,6 +27,12 @@ async function update(){
   }catch(e){}
   if(!panel.open) refresh=setTimeout(update,60000);
 }
+// Long text shows its first 7 lines (or the worker's short version) with a button for the rest.
+function text(brief,full,cls=""){
+  if(!full) return "";
+  if(brief&&brief.trim()!==full.trim()) return `<p class="p-text ${cls}">${h(named(brief))}</p><details><summary class="p-more">Full write-up</summary><p class="p-text">${h(named(full))}</p></details>`;
+  return `<p class="p-text p-clamp ${cls}">${h(named(full))}</p><button class="p-more" hidden>Show all</button>`;
+}
 function open(key){
   const j=JOBS.find(x=>x.key===key); if(!j) return;
   clearTimeout(refresh);
@@ -42,16 +48,23 @@ function open(key){
 <div class="meta"><span>#${h(j.channelName)}</span>${dry?'<span class="dry">dry run</span>':""}${j.permalink?`<a href="${h(j.permalink)}" target="_blank" rel="noopener">Thread ↗</a>`:""}</div>
 <h2 id="p-title">${h(j.title)}</h2><div class="state tone-${j.tone}" style="color:var(--tone)"><i></i>${h(j.stateLabel)}</div></div>
 <div class="p-body">
-${j.questions?`<h4>${j.questionsPosted?"Questions posted":"Questions to approve"}</h4>${ask&&!dry?`<textarea class="p-q" id="q">${h(named(j.questions))}</textarea>`:`<p class="p-text p-q">${h(named(j.questions))}</p>`}`:""}
+${j.blocked?`<p class="p-why tone-${j.tone}"><b>Why it's ${j.state==="failed"?"failed":"blocked"}:</b> ${h(j.blocked)}</p>`:""}
+${j.questions?`<h4>${j.questionsPosted?"Questions posted":"Questions to approve"}</h4>${ask&&!dry?`<textarea class="p-q" id="q">${h(named(j.questions))}</textarea>`:text("",j.questions,"p-q")}`:""}
 ${ask&&dry?'<p class="p-warn">This job is in dry run: posting only previews. Go live first to post in the thread.</p>':""}
-${j.answers.length?`<h4>Answers</h4>${j.answers.map(a=>`<p class="p-text"><b>${h(a.who)}:</b> ${h(named(a.text))}</p>`).join("")}`:""}
-${j.summary?`<h4>What I found</h4><p class="p-text">${h(j.summary)}</p>`:""}
-${j.fix?`<h4>${j.fix.previous?"Previous attempt (a new run is queued)":"Fix"}</h4><div class="${j.fix.previous?"p-old":""}"><p class="p-text">${h(j.fix.summary)}</p><h4>Evidence</h4><p class="p-text">${h(j.fix.evidence)}</p></div>`:""}
-${j.error?`<h4>Error</h4><p class="p-text">${h(j.error)}</p>`:""}
+${j.answers.length?`<h4>Answers</h4>${j.answers.map(a=>`<p class="p-text"><b>${h(a.who)}:</b></p>${text("",a.text)}`).join("")}`:""}
+${j.summary?`<h4>What I found</h4>${text(j.brief,j.summary)}`:""}
+${j.fix?`<h4>${j.fix.previous?"Previous attempt (a new run is queued)":"Fix"}</h4><div class="${j.fix.previous?"p-old":""}">${text(j.fix.brief,j.fix.summary)}<h4>Evidence</h4>${text("",j.fix.evidence)}</div>`:""}
+${j.error?`<h4>Error</h4>${text("",j.error)}`:""}
 <h4>History</h4><ul class="p-log">${j.log.map(l=>`<li>${h(new Date(l.at).toLocaleString("en-US",{month:"short",day:"numeric",hour:"numeric",minute:"2-digit"}))} · ${h(l.event)}</li>`).join("")}</ul>
 </div>
 ${acts.length?`<div class="p-actions">${acts.map(([a,l,c])=>`<button class="btn ${c}" data-a="${a}">${l}</button>`).join("")}<div class="p-msg" id="msg"></div></div>`:""}`;
   panel.querySelector(".p-close").onclick=()=>panel.close();
+  panel.querySelectorAll(".p-clamp").forEach(p=>{
+    const more=p.nextElementSibling;
+    if(!more?.classList.contains("p-more")) return;
+    more.hidden=p.scrollHeight<=p.clientHeight+2;
+    more.onclick=()=>{const c=p.classList.toggle("p-clamp");more.textContent=c?"Show all":"Show less";};
+  });
   panel.querySelectorAll("[data-a]").forEach(b=>b.onclick=()=>act(j,b.dataset.a));
   panel.showModal();
 }

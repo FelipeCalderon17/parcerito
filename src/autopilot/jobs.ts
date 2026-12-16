@@ -71,7 +71,9 @@ export interface PromptJob {
   answers?: { user: string; ts: string; text: string }[];
   /** Linear's branch name for the issue. */
   branch?: string;
-  fix?: { summary: string; evidence: string; worktree?: string };
+  fix?: { summary: string; brief?: string; evidence: string; worktree?: string };
+  /** Why it's blocked or failed, in one short sentence, for the board's card. */
+  blocked?: string;
   pr?: {
     url: string;
     number: number;
@@ -161,4 +163,26 @@ export function autopilotSince(text: string, timeZone: string, now = new Date())
     .find((p) => p.type === "timeZoneName")!
     .value.replace("GMT", "");
   return new Date(`${day}T00:00:00${offset || "Z"}`);
+}
+
+/** The card's short reason when a fix run stops without its own `why`. */
+export const STOPPED_WHY: Record<string, string> = {
+  not_reproduced: "Couldn't reproduce it: the AI's answers weren't the problem.",
+  check_failed: "The prompt change didn't pass the evals.",
+  blocked: "Needs a ruling or your call before it can go on.",
+};
+
+/** Why a job is blocked or failed, in one short sentence; older jobs fall back on their last log line. */
+export function blockedReason(job: PromptJob): string | undefined {
+  if (!["fix_blocked", "greptile_blocked", "review_blocked", "failed"].includes(job.state)) return undefined;
+  if (job.blocked) return job.blocked;
+  if (job.state === "failed") return job.error ? firstSentence(job.error) : undefined;
+  const stopped = job.log.at(-1)?.event.match(/^fix stopped: (\w+)/)?.[1];
+  return stopped ? STOPPED_WHY[stopped] : undefined;
+}
+
+function firstSentence(text: string): string {
+  const line = text.split("\n")[0]!.trim();
+  const sentence = line.match(/^.{1,160}?[.!?](\s|$)/)?.[0]?.trim() ?? line;
+  return sentence.length > 160 ? `${sentence.slice(0, 157)}…` : sentence;
 }

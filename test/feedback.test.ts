@@ -106,3 +106,11 @@ test("chartUrl needs the case; the Linear description has counts and charts only
   assert.match(description, /2 feedback: 1 rejected, 1 missing value, 0 comment\./);
   assert.match(description, /\[Chart 1\]\(https:\/\/app\.getlimeai\.com\/cases\/case-1/);
 });
+
+test("blockedReason gives the card one short sentence, falling back on old jobs' log", async () => {
+  const { blockedReason } = await import("../src/autopilot/jobs.js");
+  assert.equal(blockedReason(job("a", { state: "fix_blocked", blocked: "Values were typed by hand." })), "Values were typed by hand.");
+  assert.match(blockedReason(job("b", { state: "fix_blocked", log: [{ at: "", event: "fix stopped: not_reproduced" }] }))!, /Couldn't reproduce/);
+  assert.equal(blockedReason(job("c", { state: "failed", error: "Prod refused. Long detail\nmore" })), "Prod refused.");
+  assert.equal(blockedReason(job("d", { state: "pr_open", blocked: "stale" })), undefined);
+});

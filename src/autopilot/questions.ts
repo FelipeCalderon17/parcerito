@@ -6,6 +6,8 @@ export interface Understanding {
   topic: string;
   /** What's asked, what Lime does today, what needs to be done. For Felipe, never posted to the channel. */
   summary: string;
+  /** The summary in at most 6 short lines, for the board. */
+  brief?: string;
   /** Questions for the reporter before a fix; empty when none are needed. At most 5. */
   questions: Question[];
   /** The form fields the issue is about (form.key + field.key), so field feedback on them joins this job. */
@@ -106,10 +108,11 @@ export function renderQuestions(
 export const UNDERSTANDING_SCHEMA = {
   type: "object",
   additionalProperties: false,
-  required: ["topic", "summary", "questions"],
+  required: ["topic", "summary", "brief", "questions"],
   properties: {
     topic: { type: "string", description: 'Short topic, e.g. "A1255 Transportation answers"' },
     summary: { type: "string", description: "What is asked, what Lime does today, what needs to be done. Short." },
+    brief: { type: "string", description: "The summary in at most 6 short lines, plain words, for the board." },
     questions: {
       type: "array",
       maxItems: MAX_QUESTIONS,
@@ -191,6 +194,10 @@ export interface FixOutcome {
    */
   outcome: "pr_opened" | "ready_no_pr" | "not_reproduced" | "check_failed" | "blocked";
   summary: string;
+  /** The summary in at most 6 short lines, for the board. */
+  brief?: string;
+  /** When it stopped: why, in one short sentence. */
+  why?: string;
   /** Eval proof: x of 5 → y of 5 per visit and role, Needs review / Other fields / Filled fields lines. */
   evidence: string;
   prUrl?: string;
@@ -202,6 +209,8 @@ export interface GreptileOutcome {
   /** pushed: comments handled, pushed and Greptile asked again. blocked: needs Felipe, `summary` says why. */
   outcome: "pushed" | "blocked";
   summary: string;
+  /** When blocked: why, in one short sentence. */
+  why?: string;
 }
 
 export type JobResult =
@@ -214,10 +223,12 @@ export type JobResult =
 export const FIX_SCHEMA = {
   type: "object",
   additionalProperties: false,
-  required: ["outcome", "summary", "evidence"],
+  required: ["outcome", "summary", "brief", "evidence"],
   properties: {
     outcome: { type: "string", enum: ["pr_opened", "ready_no_pr", "not_reproduced", "check_failed", "blocked"] },
     summary: { type: "string" },
+    brief: { type: "string", description: "The summary in at most 6 short lines, plain words, for the board." },
+    why: { type: "string", description: "Only when it stopped: why, in one short sentence (at most 15 words)." },
     evidence: { type: "string" },
     prUrl: { type: "string" },
     branch: { type: "string" },
@@ -229,7 +240,11 @@ export const GREPTILE_SCHEMA = {
   type: "object",
   additionalProperties: false,
   required: ["outcome", "summary"],
-  properties: { outcome: { type: "string", enum: ["pushed", "blocked"] }, summary: { type: "string" } },
+  properties: {
+    outcome: { type: "string", enum: ["pushed", "blocked"] },
+    summary: { type: "string" },
+    why: { type: "string", description: "Only when blocked: why, in one short sentence (at most 15 words)." },
+  },
 } as const;
 
 /** Greptile's score from its summary comment ("Confidence Score: 4/5"), or undefined. */

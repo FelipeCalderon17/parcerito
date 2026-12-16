@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
-import type { JobState, JobStore, PromptJob } from "./jobs.js";
+import { blockedReason, type JobState, type JobStore, type PromptJob } from "./jobs.js";
 
 /** Board columns, left to right, and the job states each one holds. */
 export const COLUMNS: { title: string; hint: string; states: JobState[] }[] = [
@@ -80,7 +80,8 @@ function card(job: PromptJob, names: Map<string, string>, now: number): string {
     job.greptile?.score !== undefined ? `<span class="score s${job.greptile.score}">Greptile ${job.greptile.score}/5</span>` : "",
   ].filter(Boolean);
   const last = job.log.at(-1);
-  const note = job.state === "failed" && job.error ? job.error : last?.event;
+  const why = blockedReason(job);
+  const note = why ? `Why: ${why}` : last?.event;
   return `<article class="card tone-${state.tone}" data-tone="${state.tone}" data-mode="${job.mode}" data-key="${esc(job.key)}" tabindex="0" aria-label="Open ${esc(job.title)}">
   <div class="meta">${job.ehr ? `<span class="ehr">${esc(job.ehr)}</span>` : ""}<span>#${esc(job.channelName)}</span>${
     job.mode === "dry-run" ? `<span class="dry" title="Nothing posted to the channel or Linear">dry run</span>` : ""
@@ -104,11 +105,15 @@ export interface JobDetail {
   tone: Tone;
   mode: PromptJob["mode"];
   summary?: string;
+  /** The summary in at most 6 lines, when the worker wrote one. */
+  brief?: string;
+  /** Why it's blocked or failed, one short sentence. */
+  blocked?: string;
   questions?: string;
   questionsPosted: boolean;
   answers: { who: string; text: string }[];
   /** The fix write-up; `previous` when it's from an earlier attempt and a new run is queued. */
-  fix?: { summary: string; evidence: string; previous: boolean };
+  fix?: { summary: string; brief?: string; evidence: string; previous: boolean };
   error?: string;
   log: { at: string; event: string }[];
 }
@@ -124,11 +129,18 @@ export function jobDetail(job: PromptJob, names: Map<string, string>, now = Date
     tone: STATES[job.state].tone,
     mode: job.mode,
     summary: job.understanding?.summary,
+    brief: job.understanding?.brief,
+    blocked: blockedReason(job),
     questions: job.questionsText,
     questionsPosted: Boolean(job.questionsTs),
     answers: (job.answers ?? []).map((a) => ({ who: names.get(a.user) ?? "reporter", text: a.text })),
     fix: job.fix
-      ? { summary: job.fix.summary, evidence: job.fix.evidence, previous: ["ready_to_fix", "queued_fix"].includes(job.state) }
+      ? {
+          summary: job.fix.summary,
+          brief: job.fix.brief,
+          evidence: job.fix.evidence,
+          previous: ["ready_to_fix", "queued_fix"].includes(job.state),
+        }
       : undefined,
     error: job.error,
     log: job.log.slice(-8).reverse(),
@@ -243,6 +255,9 @@ dialog[open]{animation:in .2s ease both}
 .p-body{padding:4px 22px 22px}
 .p-body h4{margin:18px 0 6px;font:500 11px "JetBrains Mono",monospace;text-transform:uppercase;letter-spacing:.07em;color:var(--mute)}
 .p-text{white-space:pre-wrap;overflow-wrap:anywhere;margin:0;font-size:13.5px}
+.p-clamp{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:7;line-clamp:7;overflow:hidden}
+.p-more{background:none;border:0;padding:4px 0 0;color:var(--muted,#888);font:inherit;font-size:12.5px;cursor:pointer;text-decoration:underline}
+.p-why{margin:0 0 4px;padding:8px 10px;border-radius:8px;background:color-mix(in srgb,var(--tone,#e5534b) 12%,transparent);font-size:13.5px}
 .p-q{background:color-mix(in srgb,var(--lime) 9%,var(--panel));border:1px solid var(--line);border-radius:10px;padding:12px 14px}
 textarea.p-q{width:100%;min-height:260px;font:13px/1.5 "Schibsted Grotesk",sans-serif;color:var(--ink);resize:vertical}
 .p-actions{position:sticky;bottom:0;display:flex;flex-wrap:wrap;gap:8px;padding:14px 22px;border-top:1px solid var(--line);background:var(--panel)}
