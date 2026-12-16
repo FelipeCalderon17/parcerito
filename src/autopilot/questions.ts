@@ -8,6 +8,8 @@ export interface Understanding {
   summary: string;
   /** Questions for the reporter before a fix; empty when none are needed. At most 5. */
   questions: Question[];
+  /** The form fields the issue is about (form.key + field.key), so field feedback on them joins this job. */
+  fields?: { formKey: string; fieldKey: string }[];
 }
 
 export interface Question {
@@ -26,13 +28,65 @@ export const FYI_BY_EHR: Partial<Record<Ehr, string>> = {
   kantime: "U0B01BNADQV",
 };
 
+/** Who answers questions about form review feedback, by EHR (Felipe's rule). WellSky is skipped for now. */
+export const OWNERS_BY_EHR: Partial<Record<Ehr, string[]>> = {
+  axxess: ["U0BPDCRQGMA"], // Megan
+  netsmart: ["U0AGD7E7NKD", "U0AC8JW9HQ9"], // Abi, Collins
+  kantime: ["U0B01BNADQV"], // Midge
+};
+
+/** One form review feedback (field_feedback, source form_review): ids and names only, never its text or values. */
+export interface FeedbackItem {
+  id: string;
+  createdAt: string;
+  /** reject | missing_value | comment */
+  action: string;
+  ehr: Ehr;
+  formId: string;
+  formKey: string;
+  formName: string;
+  fieldId: string;
+  fieldKey: string;
+  fieldLabel: string;
+  taskId: string;
+  caseId?: string;
+  orgId?: string;
+}
+
+/** The chart in the Lime web app, on the task's tab. */
+export function chartUrl(item: Pick<FeedbackItem, "taskId" | "caseId" | "orgId">): string | undefined {
+  if (!item.caseId) return undefined;
+  const params = new URLSearchParams({ tab: "tasks", taskId: item.taskId, ...(item.orgId ? { orgId: item.orgId } : {}) });
+  return `https://app.getlimeai.com/cases/${item.caseId}?${params}`;
+}
+
+/** "3 reviewers gave feedback on <field> in <form> (chart 1, chart 2)", for the channel message's opening line. */
+export function feedbackHeadline(items: FeedbackItem[]): string {
+  const first = items[0]!;
+  const charts = [...new Set(items.map((i) => chartUrl(i)).filter((u): u is string => Boolean(u)))].slice(0, 5);
+  const links = charts.map((url, i) => `<${url}|chart ${i + 1}>`).join(", ");
+  const n = items.length;
+  return `${n === 1 ? "A reviewer" : `${n} reviewers`} gave feedback on *${first.fieldLabel || first.fieldKey}* in *${first.formName}*${links ? ` (${links})` : ""}`;
+}
+
+/** The owners' tags for an EHR: `<@U1> <@U2> `. */
+export function ownerTags(ehr: Ehr | undefined): string {
+  return (ehr ? (OWNERS_BY_EHR[ehr] ?? []) : []).map((id) => `<@${id}> `).join("");
+}
+
 /**
  * The thread message in Felipe's question format: a topic line tagging the reporter, questions numbered 1 to n
  * with a), b), c) options and the suggestion marked, an FYI line, then "Thanks!". Plain text, no code block.
  */
-export function renderQuestions(u: Understanding, opts: { reporterId?: string; ehr?: Ehr }): string {
+export function renderQuestions(
+  u: Understanding,
+  opts: { reporterId?: string; ehr?: Ehr; feedback?: FeedbackItem[] },
+): string {
   const tag = opts.reporterId ? `<@${opts.reporterId}> ` : "";
-  const lines = [`${tag}on the ${u.topic}:`, ""];
+  // Feedback questions open a new channel message: tag the EHR's owners and say what the feedback was on.
+  const lines = opts.feedback?.length
+    ? [`${ownerTags(opts.ehr)}${feedbackHeadline(opts.feedback)}. A few questions before I fix it:`, ""]
+    : [`${tag}on the ${u.topic}:`, ""];
   u.questions.slice(0, MAX_QUESTIONS).forEach((q, i) => {
     lines.push(`${i + 1}. ${q.text.trim()}`);
     q.options.forEach((o, j) => {
@@ -42,7 +96,7 @@ export function renderQuestions(u: Understanding, opts: { reporterId?: string; e
     });
     lines.push("");
   });
-  const fyi = opts.ehr ? FYI_BY_EHR[opts.ehr] : undefined;
+  const fyi = opts.ehr && !opts.feedback?.length ? FYI_BY_EHR[opts.ehr] : undefined;
   if (fyi) lines.push(`FYI <@${fyi}>`, "");
   lines.push("Thanks!");
   return lines.join("\n");
@@ -79,12 +133,25 @@ export const UNDERSTANDING_SCHEMA = {
         },
       },
     },
+    fields: {
+      type: "array",
+      description: "The form fields the issue is about: form.key (e.g. axxess_soc_rn) and field.key, as in prod.",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["formKey", "fieldKey"],
+        properties: { formKey: { type: "string" }, fieldKey: { type: "string" } },
+      },
+    },
   },
 } as const;
 
 /** The DM message that hands a step to the Mac worker; the worker answers in its thread with RESULT_FILE. */
 export const JOB_EVENT = "parcerito_autopilot_job";
 export const RESULT_FILE = "autopilot-result.json";
+/** The DM message the Mac worker posts with new form review feedback (FEEDBACK_FILE in it); Railway turns it into jobs. */
+export const FEEDBACK_EVENT = "parcerito_feedback_batch";
+export const FEEDBACK_FILE = "feedback-batch.json";
 
 export type Step = "understand" | "fix" | "greptile" | "review";
 /** Worker requests: the job steps plus "cleanup", which deletes a finished job's local prod data and has no result. */
@@ -109,6 +176,8 @@ export interface JobRequest {
   greptileScore?: number;
   /** Who left the unresolved review feedback (review step). */
   reviewers?: string;
+  /** field_feedback ids when the job comes from form review feedback: the worker reads their text from prod. */
+  feedbackIds?: string[];
 }
 
 export interface FixOutcome {

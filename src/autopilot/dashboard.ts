@@ -18,6 +18,7 @@ type Tone = "you" | "them" | "busy" | "good" | "idle";
 
 /** What each state means on a card, and whose move it is. */
 const STATES: Record<JobState, { label: string; tone: Tone }> = {
+  backlog: { label: "In line", tone: "idle" },
   picked_up: { label: "Picked up", tone: "busy" },
   linked: { label: "Linked to Linear", tone: "busy" },
   queued_understand: { label: "Reading the issue", tone: "busy" },
@@ -65,9 +66,13 @@ export function stateLabel(job: PromptJob, now: number): string {
 
 function card(job: PromptJob, names: Map<string, string>, now: number): string {
   const state = STATES[job.state];
-  const reporter = job.reporterId ? (names.get(job.reporterId) ?? "reporter") : "someone";
+  const reporter = job.feedback
+    ? `${job.feedback.items.length} form review feedback`
+    : job.reporterId
+      ? (names.get(job.reporterId) ?? "reporter")
+      : "someone";
   const links = [
-    `<a href="${esc(job.permalink)}" target="_blank" rel="noopener">Thread ↗</a>`,
+    job.permalink ? `<a href="${esc(job.permalink)}" target="_blank" rel="noopener">Thread ↗</a>` : "",
     job.linear && !job.linear.identifier.startsWith("DRY-RUN")
       ? `<a href="${esc(job.linear.url)}" target="_blank" rel="noopener">${esc(job.linear.identifier)} ↗</a>`
       : "",
@@ -80,7 +85,7 @@ function card(job: PromptJob, names: Map<string, string>, now: number): string {
   <div class="meta">${job.ehr ? `<span class="ehr">${esc(job.ehr)}</span>` : ""}<span>#${esc(job.channelName)}</span>${
     job.mode === "dry-run" ? `<span class="dry" title="Nothing posted to the channel or Linear">dry run</span>` : ""
   }</div>
-  <h3><a href="${esc(job.permalink)}" target="_blank" rel="noopener">${esc(job.title)}</a></h3>
+  <h3>${job.permalink ? `<a href="${esc(job.permalink)}" target="_blank" rel="noopener">${esc(job.title)}</a>` : esc(job.title)}</h3>
   <div class="who">${esc(reporter)} · <time datetime="${esc(job.updatedAt)}">${ago(job.updatedAt, now)}</time></div>
   <div class="state"><i></i>${esc(stateLabel(job, now))}</div>
   ${note ? `<p class="note">${esc(note.slice(0, 160))}</p>` : ""}
@@ -145,8 +150,12 @@ const scriptJson = (value: unknown) => JSON.stringify(value).replace(/</g, "\\u0
 
 /** The whole board as one HTML page. Pure, so it's testable: jobs and reporter names in, HTML out. */
 export function renderBoard(jobs: PromptJob[], names: Map<string, string>, now = Date.now()): string {
+  // Feedback waiting its turn shows as a count, not hundreds of cards.
+  const backlog = jobs.filter((j) => j.state === "backlog").length;
   const visible = jobs.filter(
-    (j) => !["closed", "stopped", "pr_closed"].includes(j.state) || now - Date.parse(j.updatedAt) < DONE_DAYS * 86_400_000,
+    (j) =>
+      j.state !== "backlog" &&
+      (!["closed", "stopped", "pr_closed"].includes(j.state) || now - Date.parse(j.updatedAt) < DONE_DAYS * 86_400_000),
   );
   const count = (tone: Tone) => visible.filter((j) => STATES[j.state].tone === tone).length;
   const active = visible.filter((j) => !["closed", "stopped", "pr_closed", "failed"].includes(j.state)).length;
@@ -254,9 +263,10 @@ footer{padding:0 28px 28px;color:var(--mute);font:11px "JetBrains Mono",monospac
 </head>
 <body>
 <div class="top">
-  <div class="brand"><h1>Parcerito <em>autopilot</em></h1><p>prompt issues from Slack → questions → evals → PR → prod</p></div>
+  <div class="brand"><h1>Parcerito <em>autopilot</em></h1><p>prompt issues from Slack and form review feedback → questions → evals → PR → prod</p></div>
   <div class="stats">
     <div class="stat"><b>${active}</b><span>in flight</span></div>
+    <div class="stat"><b>${backlog}</b><span>feedback fields in line</span></div>
     <div class="stat you"><b>${count("you")}</b><span>need you</span></div>
     <div class="stat them"><b>${count("them")}</b><span>on reporters</span></div>
     <div class="stat"><b>${visible.filter((j) => j.state === "closed").length}</b><span>shipped · ${DONE_DAYS}d</span></div>

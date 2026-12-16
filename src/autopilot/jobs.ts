@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { Understanding } from "./questions.js";
+import type { FeedbackItem, Understanding } from "./questions.js";
 
 export type Ehr = "axxess" | "netsmart" | "kantime" | "wellsky";
 
@@ -12,6 +12,7 @@ export type Ehr = "axxess" | "netsmart" | "kantime" | "wellsky";
  * prod (the reporter is told in the thread and the Linear issue goes to Done), or pr_closed when closed unmerged.
  */
 export type JobState =
+  | "backlog"
   | "picked_up"
   | "linked"
   | "queued_understand"
@@ -36,7 +37,7 @@ export type JobState =
   | "failed";
 
 export interface PromptJob {
-  /** `<channel>-<root ts>`, one job per Slack thread. */
+  /** `<channel>-<root ts>`, one job per Slack thread; `fb-<form id>-<field id>[-n]` for form review feedback. */
   key: string;
   channel: string;
   channelName: string;
@@ -84,6 +85,12 @@ export interface PromptJob {
   /** Reviewer feedback rounds: feedback newer than handledAt queues a /pr-code-review round on the Mac. */
   review?: { rounds: number; handledAt?: string; polledAt?: string; resumeState?: JobState };
   greptile?: { rounds: number; requestedAt: string; score?: number; scoredAt?: string; polledAt?: string };
+  /**
+   * Form review feedback this job covers, one form field per job. A feedback job has no thread until its questions
+   * (or the closing message) open one in the feedback channel; `priority` says whether it came in new or from the
+   * Nov 30 backlog, which only starts when the Mac has room.
+   */
+  feedback?: { items: FeedbackItem[]; priority: "new" | "backlog" };
   createdAt: string;
   updatedAt: string;
   log: { at: string; event: string }[];

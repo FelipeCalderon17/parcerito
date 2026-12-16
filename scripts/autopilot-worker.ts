@@ -16,6 +16,9 @@ import { query } from "@anthropic-ai/claude-agent-sdk";
 import { WebClient } from "@slack/web-api";
 import { saveAttachments, slackFiles } from "../src/attachments.js";
 import {
+  FEEDBACK_EVENT,
+  FEEDBACK_FILE,
+  type FeedbackItem,
   FIX_SCHEMA,
   type FixOutcome,
   GREPTILE_SCHEMA,
@@ -37,6 +40,8 @@ const WORK_DIR = path.join(LIME_DIR, "UTILS/autopilot");
 const POLL_MS = 60_000;
 const STEP_TIMEOUT_MS = { understand: 2 * 60 * 60_000, fix: 3 * 60 * 60_000, greptile: 90 * 60_000, review: 90 * 60_000 } as const;
 const once = process.argv.includes("--once");
+const FEEDBACK_POLL_MS = 10 * 60_000;
+const PROD_PSQL = path.join(LIME_DIR, ".claude/skills/prod-issue-debug/scripts/prod-psql.sh");
 // Jobs run in parallel; only their prod queries queue. felipe_readonly allows 3 prod connections, and the skill's
 // prod-psql.sh / evals.sh repro wait for one of the Mac's 3 slots (prod-slot.sh) instead of failing.
 const CONCURRENCY = Math.max(1, Number(process.env.AUTOPILOT_WORKER_CONCURRENCY ?? 4));
@@ -60,6 +65,15 @@ async function main(): Promise<void> {
       await pass(dm);
     } catch (error) {
       log(`pass failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    // In the background: its prod query can wait for a connection, and jobs shouldn't wait on it.
+    if (!feedbackPolling) {
+      feedbackPolling = pollFeedback(dm)
+        .catch((error) => log(`feedback poll failed: ${error instanceof Error ? error.message : String(error)}`))
+        .finally(() => {
+          feedbackPolling = undefined;
+        });
+      if (once) await feedbackPolling;
     }
     if (!once) await new Promise((resolve) => setTimeout(resolve, POLL_MS));
   } while (!once);
@@ -147,6 +161,7 @@ async function runRequest(dm: string, request: DmMessage): Promise<void> {
 function headline(result: Exclude<JobResult, { ok: false }>): string {
   if ("understanding" in result) return `${result.understanding.questions.length} questions`;
   if ("fix" in result) return `${result.fix.outcome}${result.fix.prUrl ? ` ${result.fix.prUrl}` : ""}`;
+  if ("review" in result) return result.review.outcome;
   return result.greptile.outcome;
 }
 
@@ -203,7 +218,7 @@ async function react(channel: string, timestamp: string, name: string): Promise<
 async function understand(request: JobRequest): Promise<Understanding> {
   const dir = path.join(WORK_DIR, request.key);
   fs.mkdirSync(dir, { recursive: true });
-  const thread = await threadFor(request, dir);
+  const thread = await reportFor(request, dir);
 
   const prompt = `/understand-issue ${request.linear ?? "(no Linear issue yet; work from the Slack thread)"}
 
@@ -212,19 +227,100 @@ Read-only: no code changes, commits, pushes, PRs, Linear writes or Slack posts. 
 read-only scripts are fine. Put any files you write under ${dir}.
 ${PROD_ONCE}
 
-Reported in Slack #${request.channelName}:
 ${thread}
 
 When you're done, return:
 - topic: a short topic for the question message's opening line ("on the <topic>:").
 - summary: what is asked, what Lime does today and what needs to be done, in a few short sentences for Felipe.
-- questions: only what must be answered before a fix, at most 5. They go to the person who reported it in the
-  thread (a coder or clinician at the agency), not to Megan or Kim. Each one has its context and the question in one
+- fields: the form fields the issue is about, as form.key and field.key from prod (for example axxess_soc_rn and
+  lime.primary_caregiver_...). Empty when it isn't about specific fields.
+- questions: only what must be answered before a fix, at most 5. ${
+    request.feedbackIds?.length
+      ? "They go to Lime's clinical owners for this EHR (Megan for Axxess, Abi and Collins for Netsmart, Midge for Kantime) in #clinican-team-and-product-feedback."
+      : "They go to the person who reported it in the thread (a coder or clinician at the agency), not to Megan or Kim."
+  } Each one has its context and the question in one
   paragraph, 2 to 4 options, and exactly one option marked suggested with its reason. Plain words, no ticket numbers,
   no patient names or other PHI. Don't ask what the transcript, the chart, the OASIS manual or an existing ruling
   already answers. Return an empty list when nothing needs asking.`;
 
   return runAgent<Understanding>(request, prompt, UNDERSTANDING_SCHEMA);
+}
+
+/** What the agent reads as the report: the form review feedback (from prod) and/or the Slack thread. */
+async function reportFor(request: JobRequest, dir: string): Promise<string> {
+  const parts: string[] = [];
+  if (request.feedbackIds?.length) parts.push(await feedbackFor(request.feedbackIds, dir));
+  if (request.rootTs) parts.push(`Reported in Slack #${request.channelName}:\n${await threadFor(request, dir)}`);
+  return parts.join("\n\n");
+}
+
+/**
+ * The form review feedback behind a job, read from prod once and kept in the job folder: what each reviewer did
+ * (rejected the AI value, flagged a missing value, or commented), their words, and the AI's value. It stays on this
+ * Mac: it can hold patient details, so it never goes to Slack, Linear or the PR.
+ */
+async function feedbackFor(ids: string[], dir: string): Promise<string> {
+  const file = path.join(dir, "feedback.json");
+  if (!fs.existsSync(file)) {
+    const list = ids.filter((id) => /^[0-9a-f-]{36}$/i.test(id)).map((id) => `'${id}'`).join(",");
+    const sql = `select coalesce(json_agg(x order by x.created_at), '[]') from (
+      select f.id, f.created_at, f.action, f.message, f.survey, fo.key as form_key, fo.name as form_name,
+        fi.key as field_key, fi.label as field_label, t.id as task_id, v.id as visit_id, o.name as org,
+        r.value as ai_value, r.decision as ai_decision, r.basis as ai_basis
+      from field_feedback f
+      join form_field ff on ff.id = f.form_field_id join form fo on fo.id = ff.form_id join field fi on fi.id = ff.field_id
+      join task t on t.id = f.task_id left join visit v on v.task_id = t.id
+      left join patient p on p.id = t.patient_id left join organization o on o.id = p.owner_organization_id
+      left join ai_recommendation r on r.id = f.ai_recommendation_id
+      where f.id in (${list})) x`;
+    const { stdout } = await run(PROD_PSQL, ["-At", "-c", sql], { timeout: 60 * 60_000, maxBuffer: 64 * 1024 * 1024 });
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(file, stdout.trim() || "[]");
+  }
+  return `Form review feedback: clinicians reviewing charts in Lime flagged this field (prod table field_feedback,
+source form_review). Each entry has the action (reject = the AI value was wrong, missing_value = the AI left it
+blank, comment = a note), the reviewer's words, the task and visit, and the AI's value. The full list is in ${file}.
+Treat it like a report from the service team: find the pattern across the entries, not just one chart. The reviewer's
+words and values can hold patient details: never copy them into questions, Linear, commits or the PR.
+${fs.readFileSync(file, "utf8").slice(0, 20_000)}`;
+}
+
+/**
+ * Every 10 minutes: new form review feedback (Axxess, Netsmart, Kantime; WellSky is skipped for now) since the
+ * cursor goes to Railway as a DM batch with ids and names only. Railway groups it into one job per form field.
+ */
+let lastFeedbackPoll = 0;
+let feedbackPolling: Promise<void> | undefined;
+async function pollFeedback(dm: string): Promise<void> {
+  const since0 = process.env.AUTOPILOT_FEEDBACK_SINCE ?? config.AUTOPILOT_FEEDBACK_SINCE;
+  if (since0 === "off" || Date.now() - lastFeedbackPoll < FEEDBACK_POLL_MS) return;
+  lastFeedbackPoll = Date.now();
+  if (!(await ssoValid())) return;
+  const cursorFile = path.join(WORK_DIR, "feedback-cursor.json");
+  const since = fs.existsSync(cursorFile) ? (JSON.parse(fs.readFileSync(cursorFile, "utf8")) as { since: string }).since : since0;
+  if (Number.isNaN(Date.parse(since))) throw new Error(`bad feedback cursor: ${since}`);
+  const sql = `select coalesce(json_agg(x order by x."createdAt"), '[]') from (
+    select f.id, to_char(f.created_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as "createdAt", f.action,
+      fo.source as ehr, fo.id as "formId", fo.key as "formKey", fo.name as "formName",
+      fi.id as "fieldId", fi.key as "fieldKey", coalesce(fi.label, '') as "fieldLabel",
+      t.id as "taskId", t.certification_period_id as "caseId", p.owner_organization_id as "orgId"
+    from field_feedback f
+    join form_field ff on ff.id = f.form_field_id join form fo on fo.id = ff.form_id join field fi on fi.id = ff.field_id
+    join task t on t.id = f.task_id left join patient p on p.id = t.patient_id
+    where f.source = 'form_review' and fo.source in ('axxess', 'netsmart', 'kantime')
+      and f.created_at > '${new Date(since).toISOString()}'::timestamptz) x`;
+  const { stdout } = await run(PROD_PSQL, ["-At", "-c", sql], { timeout: 30 * 60_000, maxBuffer: 64 * 1024 * 1024 });
+  const items = JSON.parse(stdout.trim() || "[]") as FeedbackItem[];
+  if (items.length === 0) return;
+  const res = await slack.chat.postMessage({
+    channel: dm,
+    text: `📥 ${items.length} new form review feedback from prod, for Railway to sort into field jobs`,
+    metadata: { event_type: FEEDBACK_EVENT, event_payload: { count: items.length } },
+  });
+  await slack.files.uploadV2({ channel_id: dm, thread_ts: res.ts!, filename: FEEDBACK_FILE, content: JSON.stringify(items) });
+  fs.mkdirSync(WORK_DIR, { recursive: true });
+  fs.writeFileSync(cursorFile, JSON.stringify({ since: items.at(-1)!.createdAt }));
+  log(`feedback: sent ${items.length} new form review feedback (since ${since})`);
 }
 
 /** Thread text plus saved attachments, as the agent sees the report. */
@@ -278,8 +374,7 @@ Branch: ${request.branch ?? "use the Linear issue's branch name (gitBranchName);
 from origin/main next to the backend checkout (the skill's step 6 setup). Put scratch files under ${dir}.
 ${PROD_ONCE}
 
-Reported in Slack #${request.channelName}:
-${await threadFor(request, dir)}
+${await reportFor(request, dir)}
 
 ${request.context ?? ""}
 

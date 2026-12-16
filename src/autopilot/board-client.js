@@ -39,7 +39,7 @@ function open(key){
   if(["fix_blocked","fix_previewed","greptile_blocked","review_blocked","failed"].includes(j.state)) acts.push(["retry","Retry",dry?"":"primary"]);
   if(!["closed","stopped","pr_closed","merged"].includes(j.state)) acts.push(["stop","Stop","danger"]);
   panel.innerHTML=`<div class="p-head"><button class="p-close" aria-label="Close">×</button>
-<div class="meta"><span>#${h(j.channelName)}</span>${dry?'<span class="dry">dry run</span>':""}<a href="${h(j.permalink)}" target="_blank" rel="noopener">Thread ↗</a></div>
+<div class="meta"><span>#${h(j.channelName)}</span>${dry?'<span class="dry">dry run</span>':""}${j.permalink?`<a href="${h(j.permalink)}" target="_blank" rel="noopener">Thread ↗</a>`:""}</div>
 <h2 id="p-title">${h(j.title)}</h2><div class="state tone-${j.tone}" style="color:var(--tone)"><i></i>${h(j.stateLabel)}</div></div>
 <div class="p-body">
 ${j.questions?`<h4>${j.questionsPosted?"Questions posted":"Questions to approve"}</h4>${ask&&!dry?`<textarea class="p-q" id="q">${h(named(j.questions))}</textarea>`:`<p class="p-text p-q">${h(named(j.questions))}</p>`}`:""}

@@ -67,6 +67,11 @@ const schema = z.object({
   AUTOPILOT_LIVE_JOBS: list,
   // Live job keys whose question drafts Felipe approved outside Slack: posted at startup.
   AUTOPILOT_APPROVED_JOBS: list,
+  // Form review feedback (prod field_feedback): the Mac worker reads it from this date, and questions and closing
+  // messages go to this channel, tagging the EHR's owners. "off" stops reading it.
+  AUTOPILOT_FEEDBACK_SINCE: z.string().default("2026-11-30T00:00:00Z"),
+  AUTOPILOT_FEEDBACK_CHANNEL: z.string().default("C0BPEHSTSBW"),
+  AUTOPILOT_FEEDBACK_CHANNEL_NAME: z.string().default("clinican-team-and-product-feedback"),
   // The autopilot board (src/autopilot/dashboard.ts): served on PORT when the token is set.
   DASHBOARD_TOKEN: z.string().min(24).optional(),
   PORT: z.coerce.number().default(8080),

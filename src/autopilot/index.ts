@@ -3,9 +3,16 @@ import { classify, type ThreadMessage } from "../agenda/ack.js";
 import { type LinkedIssue, LinearClient } from "../agenda/linear.js";
 import type { Config } from "../config.js";
 import { chunkMessage } from "../slack-format.js";
+import { nextFeedbackJob, planFeedback } from "./feedback.js";
 import { ehrFromChannel, type JobState, JobStore, type PromptJob } from "./jobs.js";
 import {
+  chartUrl,
+  FEEDBACK_EVENT,
+  FEEDBACK_FILE,
+  type FeedbackItem,
+  feedbackHeadline,
   type FixOutcome,
+  ownerTags,
   type GreptileOutcome,
   greptileScore,
   JOB_EVENT,
@@ -87,6 +94,8 @@ export class Autopilot {
     if (this.ticking) return;
     this.ticking = true;
     try {
+      await this.ingestFeedback().catch((error) => console.error("[autopilot] feedback intake failed", error));
+      await this.startFeedbackJob().catch((error) => console.error("[autopilot] feedback start failed", error));
       for (const job of this.jobs.list()) {
         try {
           if (job.state.startsWith("queued_")) await this.collectResult(job);
@@ -145,7 +154,7 @@ export class Autopilot {
   /** Short reference: channel and title linked to the thread, plus the Linear issue when it's real. */
   private ref(job: PromptJob): string {
     const linear = this.realLinear(job) && job.linear ? ` · <${job.linear.url}|${job.linear.identifier}>` : "";
-    return `<#${job.channel}> · <${job.permalink}|${job.title}>${linear}`;
+    return `<#${job.channel}> · ${job.permalink ? `<${job.permalink}|${job.title}>` : job.title}${linear}`;
   }
 
   /**
@@ -355,6 +364,7 @@ export class Autopilot {
       rootTs: job.rootTs,
       linear: this.realLinear(job),
       branch: job.branch,
+      ...(job.feedback?.items.length ? { feedbackIds: job.feedback.items.slice(0, 40).map((i) => i.id) } : {}),
       ...extra,
     };
     const what = {
@@ -449,12 +459,13 @@ export class Autopilot {
 
   private async onUnderstood(job: PromptJob, u: Understanding): Promise<void> {
     job.understanding = u;
+    this.absorbFeedback(job);
     if (u.questions.length === 0) {
       await this.notify(`🧠 No questions needed, starting the fix: ${this.ref(job)}`, u.summary);
       await this.queueFix(job, "no questions");
       return;
     }
-    const draft = renderQuestions(u, { reporterId: job.reporterId, ehr: job.ehr });
+    const draft = renderQuestions(u, { reporterId: job.reporterId, ehr: job.ehr, feedback: job.feedback?.items });
     const ts = await this.notify(
       `📝 ${u.questions.length} question(s) to approve: ${this.ref(job)}. Reply in this thread: \`ok\`, \`skip\`, \`stop\` or your edited version.`,
       `*Draft for the thread:*\n${draft}\n\n*What I found:*\n${u.summary}`,
@@ -580,7 +591,9 @@ export class Autopilot {
       this.jobs.save(job, `questions previewed${edited ? " (edited)" : ""}`);
       return;
     }
-    const res = await this.client.chat.postMessage({ channel: job.channel, thread_ts: job.rootTs, text });
+    // A feedback job has no thread yet: its questions open one in the feedback channel.
+    const res = await this.client.chat.postMessage({ channel: job.channel, thread_ts: job.rootTs || undefined, text });
+    if (!job.rootTs && res.ts) await this.openThread(job, res.ts);
     job.questionsTs = res.ts;
     job.questionsPostedAt = new Date().toISOString();
     job.state = "questions_posted";
@@ -590,8 +603,13 @@ export class Autopilot {
   /** A message in a channel thread: records the reporter's answers to our questions. */
   async onThreadMessage(msg: { channel: string; threadTs?: string; user: string; ts: string; text: string }): Promise<void> {
     if (!msg.threadTs) return;
-    const job = this.jobs.get(`${msg.channel}-${msg.threadTs}`);
-    if (!job || this.teamIds.includes(msg.user) || msg.user === this.botUserId()) return;
+    const job =
+      this.jobs.get(`${msg.channel}-${msg.threadTs}`) ??
+      this.jobs.list().find((j) => j.feedback && j.channel === msg.channel && j.rootTs === msg.threadTs);
+    if (!job || msg.user === this.botUserId()) return;
+    // The EHR owners who answer feedback questions are team members themselves; only Felipe's replies don't count.
+    const ignored = job.feedback ? this.config.ALLOWED_SLACK_USER_IDS : this.teamIds;
+    if (ignored.includes(msg.user)) return;
     const waiting = job.state === "questions_posted";
     // Answers often come in several messages; keep collecting until the fix starts (see answersSettled).
     if (!waiting && job.state !== "answered") return;
@@ -887,8 +905,11 @@ export class Autopilot {
   /** The fix is live: tell the reporter in the thread, move the Linear issue to Done, tell Felipe. */
   private async closeLoop(job: PromptJob): Promise<void> {
     // A merged fix is real, so the loop closes for real in dry run too: the reporter hears it and Linear moves to Done.
-    const text = `${job.reporterId ? `<@${job.reporterId}> ` : ""}${FIXED_TEXT}`;
-    await this.client.chat.postMessage({ channel: job.channel, thread_ts: job.rootTs, text });
+    const text =
+      job.feedback && !job.rootTs
+        ? `${this.tags(job)}${feedbackHeadline(job.feedback.items)}: ${FIXED_TEXT}`
+        : `${this.tags(job)}${FIXED_TEXT}`;
+    await this.client.chat.postMessage({ channel: job.channel, thread_ts: job.rootTs || undefined, text });
     const notes: string[] = [];
     const linear = this.realLinear(job);
     if (linear && this.config.LINEAR_API_KEY) {
@@ -912,7 +933,7 @@ export class Autopilot {
       await this.client.chat.postMessage({
         channel: job.channel,
         thread_ts: job.rootTs,
-        text: `${job.reporterId ? `<@${job.reporterId}> ` : ""}friendly ping on the questions above when you get a chance 🙏`,
+        text: `${this.tags(job)}friendly ping on the questions above when you get a chance 🙏`,
       });
       job.remindedAt = new Date(now).toISOString();
       this.jobs.save(job, "reminded");
@@ -974,12 +995,157 @@ export class Autopilot {
   }
 
   /** One short DM line: channel, who reported it and what, linked to the thread (and the Linear issue when real). */
+  /** Who a job's channel messages tag: the EHR's owners for feedback, the reporter for a Slack thread. */
+  private tags(job: PromptJob): string {
+    if (job.feedback && !job.reporterId) return ownerTags(job.ehr);
+    return job.reporterId ? `<@${job.reporterId}> ` : "";
+  }
+
+  private async openThread(job: PromptJob, ts: string): Promise<void> {
+    job.rootTs = ts;
+    job.permalink =
+      (await this.client.chat.getPermalink({ channel: job.channel, message_ts: ts }).catch(() => null))?.permalink ?? "";
+  }
+
+  /**
+   * Reads the feedback batches the Mac worker posts in the DM (ids and names only, never the feedback text) and turns
+   * them into one job per form field, or adds them to the job already on that field. 📥 marks a batch as read.
+   */
+  private async ingestFeedback(): Promise<void> {
+    const dm = await this.dm();
+    const history = await this.client.conversations.history({
+      channel: dm,
+      oldest: String(Date.now() / 1000 - 14 * 24 * 3600),
+      limit: 200,
+      include_all_metadata: true,
+    });
+    type Batch = { ts?: string; metadata?: { event_type?: string }; reactions?: { name?: string }[] };
+    type FileRef = { name?: string; url_private_download?: string; url_private?: string };
+    const batches = ((history.messages ?? []) as Batch[])
+      .filter((m) => m.metadata?.event_type === FEEDBACK_EVENT && !m.reactions?.some((r) => r.name === "inbox_tray"))
+      .reverse();
+    for (const batch of batches) {
+      if (!batch.ts) continue;
+      // The worker uploads the batch file in the message's thread.
+      const replies = await this.client.conversations.replies({ channel: dm, ts: batch.ts, limit: 20 });
+      const file = (replies.messages ?? [])
+        .flatMap((m) => ((m as { files?: FileRef[] }).files ?? []))
+        .find((f) => f.name === FEEDBACK_FILE);
+      const url = file?.url_private_download ?? file?.url_private;
+      if (!url) continue;
+      const res = await fetch(url, { headers: { Authorization: `Bearer ${this.config.SLACK_BOT_TOKEN}` } });
+      if (!res.ok) throw new Error(`couldn't download the feedback batch (HTTP ${res.status})`);
+      const items = ((await res.json()) as FeedbackItem[]).filter((i) => ["axxess", "netsmart", "kantime"].includes(i.ehr));
+      const plan = planFeedback(items, this.jobs.list(), Date.now());
+      for (const join of plan.joins) {
+        const job = this.jobs.get(join.key);
+        if (!job) continue;
+        job.feedback = { items: [...(job.feedback?.items ?? []), ...join.items], priority: job.feedback?.priority ?? "new" };
+        this.jobs.save(job, `${join.items.length} more feedback`);
+      }
+      for (const create of plan.creates) this.createFeedbackJob(create.items, create.priority);
+      await this.client.reactions.add({ channel: dm, timestamp: batch.ts, name: "inbox_tray" }).catch(() => {});
+      if (plan.creates.length || plan.joins.length) {
+        await this.tellFelipe(
+          `📥 Form review feedback: ${plan.creates.length} new field job(s) (${plan.creates.filter((c) => c.priority === "backlog").length} backlog), ${plan.joins.reduce((n, j) => n + j.items.length, 0)} feedback added to jobs already on their field.`,
+        );
+      }
+    }
+  }
+
+  private createFeedbackJob(items: FeedbackItem[], priority: "new" | "backlog"): PromptJob {
+    const first = items[0]!;
+    let key = `fb-${first.formId}-${first.fieldId}`;
+    for (let n = 2; this.jobs.get(key); n++) key = `fb-${first.formId}-${first.fieldId}-${n}`;
+    const now = new Date().toISOString();
+    return this.jobs.save(
+      {
+        key,
+        channel: this.config.AUTOPILOT_FEEDBACK_CHANNEL,
+        channelName: this.config.AUTOPILOT_FEEDBACK_CHANNEL_NAME,
+        rootTs: "",
+        permalink: "",
+        ehr: first.ehr,
+        title: `${first.formName}: ${first.fieldLabel || first.fieldKey}`,
+        reason: "Form review feedback",
+        // Felipe approves every question message, so feedback jobs post as soon as he does.
+        mode: "live",
+        state: "backlog",
+        feedback: { items, priority },
+        createdAt: now,
+        updatedAt: now,
+        log: [],
+      },
+      `from ${items.length} form review feedback (${priority})`,
+    );
+  }
+
+  /** Starts the next waiting feedback job when the Mac has room: its Linear issue, then understand-issue. */
+  private async startFeedbackJob(): Promise<void> {
+    const job = nextFeedbackJob(this.jobs.list());
+    if (!job?.feedback) return;
+    job.state = "picked_up";
+    this.jobs.save(job, "started");
+    try {
+      if (!this.config.LINEAR_API_KEY) throw new Error("LINEAR_API_KEY is not set");
+      const created = await new LinearClient(this.config.LINEAR_API_KEY, this.config.LINEAR_TEAM_KEY).createInProgressIssue(
+        `${job.title} (form review feedback)`,
+        feedbackIssueDescription(job.feedback.items),
+      );
+      job.linear = { identifier: created.identifier, url: created.url, action: "created" };
+      job.state = "linked";
+      this.jobs.save(job, `linear created ${created.identifier}`);
+    } catch (error) {
+      job.state = "failed";
+      job.error = error instanceof Error ? error.message : String(error);
+      this.jobs.save(job, `failed: ${job.error}`);
+    }
+    await this.report(job);
+    if (job.state === "linked") await this.queueStep(job, "understand");
+  }
+
+  /**
+   * A Slack report whose understand-issue named form fields takes over the feedback waiting on them, so the same
+   * field isn't worked twice; the feedback's owners are told when it's fixed.
+   */
+  private absorbFeedback(job: PromptJob): void {
+    const fields = job.understanding?.fields ?? [];
+    if (job.feedback || fields.length === 0) return;
+    for (const waiting of this.jobs.list().filter((j) => j.state === "backlog" && j.feedback)) {
+      const items = waiting.feedback!.items;
+      if (!fields.some((f) => items.some((i) => i.formKey === f.formKey && i.fieldKey === f.fieldKey))) continue;
+      job.feedback = { items: [...((job as PromptJob).feedback?.items ?? []), ...items], priority: "new" };
+      waiting.state = "stopped";
+      this.jobs.save(waiting, `merged into ${job.key}`);
+      this.jobs.save(job, `took over ${items.length} feedback from ${waiting.key}`);
+    }
+  }
+
   private async report(job: PromptJob): Promise<void> {
-    const who = job.reporterId ? await this.userName(job.reporterId) : "someone";
+    const who = job.feedback ? "form review feedback" : job.reporterId ? await this.userName(job.reporterId) : "someone";
     const linear = this.realLinear(job) && job.linear ? ` · <${job.linear.url}|${job.linear.identifier}>` : "";
-    const line = `${this.isDry(job) ? "🧪" : "🛠️"} <#${job.channel}> · ${who}: <${job.permalink}|${job.title}>${linear}`;
+    const title = job.permalink ? `<${job.permalink}|${job.title}>` : job.title;
+    const line = `${this.isDry(job) ? "🧪" : "🛠️"} <#${job.channel}> · ${who}: ${title}${linear}`;
     await this.tellFelipe(job.state === "failed" ? `${line}\n⚠️ \`${job.error}\`` : line);
   }
+}
+
+/** The Linear description for a feedback job: field, form, counts and charts. No feedback text or values (PHI). */
+export function feedbackIssueDescription(items: FeedbackItem[]): string {
+  const first = items[0]!;
+  const count = (action: string) => items.filter((i) => i.action === action).length;
+  const charts = [...new Set(items.map((i) => chartUrl(i)).filter(Boolean))].slice(0, 10);
+  return [
+    `Form review feedback on **${first.fieldLabel || first.fieldKey}** (\`${first.fieldKey}\`) in **${first.formName}** (\`${first.formKey}\`).`,
+    "",
+    `${items.length} feedback: ${count("reject")} rejected, ${count("missing_value")} missing value, ${count("comment")} comment.`,
+    "",
+    ...charts.map((url, i) => `- [Chart ${i + 1}](${url})`),
+    "",
+    `Feedback ids (prod field_feedback): ${items.map((i) => i.id).join(", ")}`,
+    "",
+    "Picked up by parcerito's prompt autopilot from form review feedback.",
+  ].join("\n");
 }
 
 /** The latest message from someone outside the team (not a bot): the person to tag. */
