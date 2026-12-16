@@ -207,7 +207,23 @@ export class Autopilot {
 
   /** The Linear issue id the worker can look up; a dry run's placeholder (DRY-RUN-n) isn't one. */
   private realLinear(job: PromptJob): string | undefined {
-    return this.isDry(job) && job.linear?.action === "created" ? undefined : job.linear?.identifier;
+    return job.linear?.identifier.startsWith("DRY-RUN-") ? undefined : job.linear?.identifier;
+  }
+
+  /**
+   * Every PR needs its Linear issue, dry run or not: before a fix, a dry run's placeholder becomes a real issue (In
+   * Progress, current cycle). The thread still hears nothing until the job goes live.
+   */
+  private async ensureRealIssue(job: PromptJob): Promise<void> {
+    if (this.realLinear(job) || !this.config.LINEAR_API_KEY) return;
+    const thread = ((await this.client.conversations.replies({ channel: job.channel, ts: job.rootTs, limit: 100 })).messages ??
+      []) as ThreadMessage[];
+    const linear = new LinearClient(this.config.LINEAR_API_KEY, this.config.LINEAR_TEAM_KEY, {
+      log: (line) => console.log(`[autopilot] ${job.key} ${line}`),
+    });
+    const created = await linear.createInProgressIssue(job.title, await this.issueDescription(job, thread));
+    job.linear = { identifier: created.identifier, url: created.url, action: "created" };
+    this.jobs.save(job, `Linear issue ${created.identifier} created for the PR`);
   }
 
   /**
@@ -382,6 +398,7 @@ export class Autopilot {
   private async queueFix(job: PromptJob, why: string): Promise<void> {
     job.state = "ready_to_fix";
     this.jobs.save(job, `ready to fix (${why})`);
+    await this.ensureRealIssue(job);
     const linear = this.realLinear(job);
     if (linear && this.config.LINEAR_API_KEY && !job.branch) {
       job.branch = await new LinearClient(this.config.LINEAR_API_KEY, this.config.LINEAR_TEAM_KEY).branchName(linear);
@@ -683,9 +700,13 @@ export class Autopilot {
     if (!pr || (pr.checkedAt && Date.now() - Date.parse(pr.checkedAt) < PR_POLL_MS)) return;
     pr.checkedAt = new Date().toISOString();
     this.jobs.save(job);
-    const data = await this.github<{ state: string; merged: boolean; merge_commit_sha: string | null; merged_at: string | null }>(
-      `repos/${pr.repo}/pulls/${pr.number}`,
-    );
+    const data = await this.github<{
+      state: string;
+      merged: boolean;
+      merge_commit_sha: string | null;
+      merged_at: string | null;
+      head: { sha: string };
+    }>(`repos/${pr.repo}/pulls/${pr.number}`);
     if (data.merged && data.merge_commit_sha && data.merged_at) {
       pr.mergeSha = data.merge_commit_sha;
       pr.mergedAt = data.merged_at;
@@ -694,11 +715,35 @@ export class Autopilot {
       this.jobs.save(job, `merged ${data.merge_commit_sha.slice(0, 8)}`);
       await this.tellFelipe(`🔀 <${pr.url}|The PR> for ${this.ref(job)} is merged. I'll tell the reporter once it's live in prod.`);
     } else if (data.state === "closed") {
+      if (await this.followReplacement(job, data.head.sha)) return;
       job.state = "pr_closed";
       this.jobs.save(job, "PR closed without merging");
       await this.queueCleanup(job);
       await this.tellFelipe(`🚫 <${pr.url}|The PR> for ${this.ref(job)} was closed without merging. I'm leaving the thread and Linear as they are.`);
     }
+  }
+
+  /**
+   * A PR closed because its branch moved (say, renamed to the Linear branch) usually has a replacement: an open PR
+   * on the same commit. The job follows it, and takes its Linear issue from the branch name if it has none.
+   */
+  private async followReplacement(job: PromptJob, headSha: string): Promise<boolean> {
+    const pr = job.pr;
+    if (!pr) return false;
+    const pulls = await this.github<{ number: number; html_url: string; state: string; head: { ref: string } }[]>(
+      `repos/${pr.repo}/commits/${headSha}/pulls`,
+    );
+    const next = pulls.find((p) => p.state === "open" && p.number !== pr.number);
+    if (!next) return false;
+    job.pr = { url: next.html_url, number: next.number, repo: pr.repo };
+    job.branch = next.head.ref;
+    const issue = linearIdFromBranch(next.head.ref);
+    if (issue && !this.realLinear(job)) {
+      job.linear = { identifier: issue, url: `https://linear.app/issue/${issue}`, action: "created" };
+    }
+    this.jobs.save(job, `PR moved to ${next.html_url}`);
+    await this.tellFelipe(`↪️ <${pr.url}|PR #${pr.number}> for ${this.ref(job)} was replaced by <${next.html_url}|#${next.number}>. Following that one.`);
+    return true;
   }
 
   /** Every 5 minutes after the merge: is a successful prod deploy at or after the merge commit? */
@@ -919,13 +964,19 @@ export function parsePrUrl(url: string): { url: string; repo: string; number: nu
   return match ? { url, repo: match[1]!, number: Number(match[2]) } : undefined;
 }
 
-/** Greptile's newest summary comment updated after `since`, with its score. */
+/** The Linear id in a Linear branch name ("felipe/eng-4420-some-title" → "ENG-4420"), if there is one. */
+export function linearIdFromBranch(branch: string): string | undefined {
+  const match = branch.match(/(?:^|\/)([a-z]+)-(\d+)(?:-|$)/i);
+  return match ? `${match[1]!.toUpperCase()}-${match[2]}` : undefined;
+}
+
 /** When the job's current step was queued: its DM request's Slack ts, or now if there is none. */
 export function stepQueuedAt(job: { requestTs?: string }): string {
   const seconds = Number(job.requestTs);
   return Number.isFinite(seconds) && seconds > 0 ? new Date(seconds * 1000).toISOString() : new Date().toISOString();
 }
 
+/** Greptile's newest summary comment updated after `since`, with its score. */
 export function latestGreptileVerdict(
   comments: { user?: { login?: string }; body?: string; updated_at: string }[],
   since: string,

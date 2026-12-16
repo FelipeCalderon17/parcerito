@@ -272,7 +272,7 @@ Unattended run for parcerito's prompt-issue autopilot: nobody answers follow-up 
 clinical questions round already happened (below), so don't hold questions for a new round.
 ${SHIP_RULES(live)}
 
-Branch: ${request.branch ?? "make one from the Linear issue, or autopilot/<short-slug> without one"}. Make the worktree
+Branch: ${request.branch ?? "use the Linear issue's branch name (gitBranchName); never autopilot/<slug>"}. Make the worktree
 from origin/main next to the backend checkout (the skill's step 6 setup). Put scratch files under ${dir}.
 ${PROD_ONCE}
 
