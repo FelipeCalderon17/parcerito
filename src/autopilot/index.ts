@@ -421,7 +421,7 @@ export class Autopilot {
     }
     if ("understanding" in result) await this.onUnderstood(job, result.understanding);
     else if ("fix" in result) await this.onFixed(job, result.fix);
-    else await this.onGreptileHandled(job, result.greptile, new Date().toISOString());
+    else await this.onGreptileHandled(job, result.greptile, stepQueuedAt(job));
   }
 
   private async onUnderstood(job: PromptJob, u: Understanding): Promise<void> {
@@ -590,7 +590,7 @@ export class Autopilot {
     const pr = fix.prUrl ? parsePrUrl(fix.prUrl) : undefined;
     if (fix.outcome === "pr_opened" && pr) {
       job.pr = pr;
-      job.greptile = { rounds: 0, requestedAt: new Date().toISOString() };
+      job.greptile = { rounds: 0, requestedAt: stepQueuedAt(job) };
       job.state = "pr_open";
       this.jobs.save(job, `PR opened ${pr.url}`);
       job.noticeTs = await this.notify(`🚀 <${pr.url}|PR #${pr.number}> opened: ${this.ref(job)}`, `${fix.summary}\n\n*Evidence:*\n${fix.evidence}`);
@@ -628,7 +628,9 @@ export class Autopilot {
     });
     if (!res.ok) throw new Error(`GitHub comments: HTTP ${res.status}`);
     const comments = (await res.json()) as { user?: { login?: string }; body?: string; updated_at: string }[];
-    const verdict = latestGreptileVerdict(comments, g.requestedAt);
+    // Greptile often answers within seconds of the "@greptile" comment, before the Mac's result even reaches us, so
+    // round 0 takes any verdict on the PR and later rounds take any verdict since that round was queued.
+    const verdict = latestGreptileVerdict(comments, g.rounds === 0 ? new Date(0).toISOString() : g.requestedAt);
     if (!verdict || verdict.at === g.scoredAt) return;
     g.score = verdict.score;
     g.scoredAt = verdict.at;
@@ -918,6 +920,12 @@ export function parsePrUrl(url: string): { url: string; repo: string; number: nu
 }
 
 /** Greptile's newest summary comment updated after `since`, with its score. */
+/** When the job's current step was queued: its DM request's Slack ts, or now if there is none. */
+export function stepQueuedAt(job: { requestTs?: string }): string {
+  const seconds = Number(job.requestTs);
+  return Number.isFinite(seconds) && seconds > 0 ? new Date(seconds * 1000).toISOString() : new Date().toISOString();
+}
+
 export function latestGreptileVerdict(
   comments: { user?: { login?: string }; body?: string; updated_at: string }[],
   since: string,
