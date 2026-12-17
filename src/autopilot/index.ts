@@ -107,6 +107,7 @@ export class Autopilot {
           if (["pr_open", "ready_for_review"].includes(job.state)) await this.pollReviews(job);
           // Every tick, not every 5 minutes: main moves often, and the repo only merges branches that are up to date.
           if (job.state === "ready_for_review") await this.autoMerge(job);
+          if (job.state === "review_blocked" && job.pr?.conflictHead) await this.conflictFixedByHand(job);
           if (["pr_open", "ready_for_review", "greptile_blocked", "review_blocked"].includes(job.state)) await this.pollMerge(job);
           else if (job.state === "merged") await this.pollDeploy(job);
         } catch (error) {
@@ -784,6 +785,19 @@ export class Autopilot {
    * An approved PR at Greptile 5/5 merges itself: threads the approval answered get resolved, a branch behind main
    * is updated through GitHub (a merge from main, not a push of new work), and once checks pass it merges.
    */
+  /** A blocked conflict round that Felipe settled by hand: a new head that merges cleanly puts the card back. */
+  private async conflictFixedByHand(job: PromptJob): Promise<void> {
+    const pr = job.pr!;
+    const data = await this.mergeData(pr.repo, pr.number);
+    if (data.headRefOid === pr.conflictHead || data.mergeStateStatus === "DIRTY") return;
+    const me = (this.ghLogin ??= (await this.github<{ login: string }>("user")).login);
+    pr.conflictHead = undefined;
+    job.blocked = undefined;
+    job.state = job.review?.resumeState ?? "ready_for_review";
+    this.syncReapproval(job, data, me);
+    this.jobs.save(job, "merge conflict resolved by hand");
+  }
+
   private async autoMerge(job: PromptJob): Promise<void> {
     const pr = job.pr;
     if (!pr) return;
