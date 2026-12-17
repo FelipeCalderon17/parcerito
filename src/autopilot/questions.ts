@@ -206,8 +206,11 @@ export interface FixOutcome {
 }
 
 export interface GreptileOutcome {
-  /** pushed: comments handled, pushed and Greptile asked again. blocked: needs Felipe, `summary` says why. */
-  outcome: "pushed" | "blocked";
+  /**
+   * pushed: comments handled, pushed and Greptile asked again. blocked: needs Felipe, `summary` says why.
+   * skipped (review step): nothing left to answer, nothing pushed.
+   */
+  outcome: "pushed" | "blocked" | "skipped";
   summary: string;
   /** When blocked: why, in one short sentence. */
   why?: string;
@@ -241,7 +244,7 @@ export const GREPTILE_SCHEMA = {
   additionalProperties: false,
   required: ["outcome", "summary"],
   properties: {
-    outcome: { type: "string", enum: ["pushed", "blocked"] },
+    outcome: { type: "string", enum: ["pushed", "blocked", "skipped"] },
     summary: { type: "string" },
     why: { type: "string", description: "Only when blocked: why, in one short sentence (at most 15 words)." },
   },

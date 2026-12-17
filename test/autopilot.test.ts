@@ -298,12 +298,12 @@ test("pendingReviewFeedback counts a person's unanswered comments, not bots or F
   assert.equal(pendingReviewFeedback({ reviewThreads: { nodes: [] }, reviews: { nodes: [] } }, "me"), undefined);
 });
 
-test("pendingReviewFeedback: an approval's body counts unless it's a bare approval", () => {
+test("pendingReviewFeedback: an approval's body is a summary, not a request", () => {
   const user = (login: string) => ({ login, __typename: "User" });
   const review = (body: string) => ({ reviewThreads: { nodes: [] }, reviews: { nodes: [{ author: user("carvares"), state: "APPROVED", body, submittedAt: "2026-12-16T17:20:09Z" }] } });
   assert.equal(pendingReviewFeedback(review("Approved."), "me"), undefined);
   assert.equal(pendingReviewFeedback(review("LGTM 👍"), "me"), undefined);
-  assert.deepEqual(pendingReviewFeedback(review("Approved, but rename the helper."), "me")?.reviewers, ["@carvares"]);
+  assert.equal(pendingReviewFeedback(review("Approved: the shared narrative text is byte-identical."), "me"), undefined);
 });
 
 describe("mergeStep", () => {
@@ -327,6 +327,17 @@ describe("mergeStep", () => {
   it("leaves a thread the reviewer still waits on", () => {
     const thread = { id: "T1", isResolved: false, comments: { nodes: [{ author: person("carvares"), createdAt: "2026-12-17T11:00:00Z" }] } };
     assert.deepEqual(mergeStep(base({ reviewThreads: { nodes: [thread] } }), "felipe"), { kind: "wait", why: "feedback" });
+  });
+  it("reads the approval from reviews when GitHub leaves reviewDecision empty", () => {
+    const thread = { id: "T1", isResolved: false, comments: { nodes: [{ author: person("felipe"), createdAt: "2026-12-17T09:00:00Z" }] } };
+    assert.deepEqual(mergeStep(base({ reviewDecision: null, reviewThreads: { nodes: [thread] } }), "felipe"), { kind: "resolve", threadIds: ["T1"] });
+  });
+  it("ignores a dismissed approval", () => {
+    const reviews = { nodes: [
+      { author: person("carvares"), state: "APPROVED", body: "", submittedAt: "2026-12-17T10:00:00Z" },
+      { author: person("carvares"), state: "DISMISSED", body: "", submittedAt: "2026-12-17T10:00:01Z" },
+    ] };
+    assert.deepEqual(mergeStep(base({ reviewDecision: null, reviews }), "felipe"), { kind: "wait", why: "not_approved" });
   });
   it("doesn't count Felipe's own approval", () => {
     const reviews = { nodes: [{ author: person("felipe"), state: "APPROVED", body: "", submittedAt: "2026-12-17T10:00:00Z" }] };

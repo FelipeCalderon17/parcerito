@@ -865,6 +865,12 @@ export class Autopilot {
 
   private async onReviewHandled(job: PromptJob, result: GreptileOutcome): Promise<void> {
     const r = (job.review ??= { rounds: 1 });
+    if (result.outcome === "skipped") {
+      // Nothing was asked, so nothing was pushed: the job goes back to where it was, approval intact.
+      job.state = r.resumeState ?? "ready_for_review";
+      this.jobs.save(job, "review round skipped: nothing to answer");
+      return;
+    }
     if (result.outcome === "blocked") {
       job.state = "review_blocked";
       job.blocked = result.why ?? "The reviewer's comments need your call.";
@@ -1312,12 +1318,10 @@ export function pendingReviewFeedback(data: ReviewData, me: string): { reviewers
     if (!thread.isResolved && last && isPerson(last.author, me)) items.push({ login: last.author.login, at: last.createdAt });
   }
   for (const review of data.reviews.nodes) {
-    // An approval can still carry a request in its body; a bare "Approved." / "LGTM" doesn't.
+    // An approval's body is the reviewer's summary ("Approved: the prompts agree…"), not a request: requests that
+    // come with an approval are its inline threads, counted above.
     const body = review.body.trim();
-    const asks =
-      review.state === "CHANGES_REQUESTED" ||
-      (review.state === "COMMENTED" && body !== "") ||
-      (review.state === "APPROVED" && body !== "" && !/^(approved|lgtm|looks good( to me)?|ship it)[.!👍 ]*$/i.test(body));
+    const asks = review.state === "CHANGES_REQUESTED" || (review.state === "COMMENTED" && body !== "");
     if (asks && review.submittedAt && isPerson(review.author, me)) items.push({ login: review.author.login, at: review.submittedAt });
   }
   if (items.length === 0) return undefined;
@@ -1347,10 +1351,19 @@ export type MergeStep =
  * requires resolved threads to merge).
  */
 export function mergeStep(data: MergeData, me: string): MergeStep {
-  if (data.reviewDecision !== "APPROVED") return { kind: "wait", why: "not_approved" };
-  const approvedAt = data.reviews.nodes
-    .filter((r) => r.state === "APPROVED" && r.submittedAt && isPerson(r.author, me))
-    .map((r) => r.submittedAt!)
+  // GitHub leaves reviewDecision empty while review threads are open, so the approval comes from the reviews: each
+  // person's latest verdict, where a dismissed approval doesn't count.
+  if (data.reviewDecision === "CHANGES_REQUESTED" || data.reviewDecision === "REVIEW_REQUIRED") return { kind: "wait", why: "not_approved" };
+  const latest = new Map<string, { state: string; at: string }>();
+  for (const r of data.reviews.nodes) {
+    if (!r.submittedAt || !isPerson(r.author, me) || !["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(r.state)) continue;
+    const prev = latest.get(r.author.login);
+    if (!prev || r.submittedAt > prev.at) latest.set(r.author.login, { state: r.state, at: r.submittedAt });
+  }
+  if ([...latest.values()].some((v) => v.state === "CHANGES_REQUESTED")) return { kind: "wait", why: "not_approved" };
+  const approvedAt = [...latest.values()]
+    .filter((v) => v.state === "APPROVED")
+    .map((v) => v.at)
     .sort()
     .at(-1);
   if (!approvedAt) return { kind: "wait", why: "not_approved" };

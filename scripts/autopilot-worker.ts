@@ -463,9 +463,10 @@ with the final text and update the PR's Evidence.
 ${SHIP_RULES(true)}
 After pushing, rebase on origin/main if GitHub shows the PR behind or conflicting, then comment "@greptile please review."
 Stop with outcome blocked (and say why) when a comment needs a clinical ruling, a product decision, or a change much
-bigger than the PR; answer nothing on the PR in that case.
+bigger than the PR; answer nothing on the PR in that case. If no person left anything to answer (an approval's
+summary is not a request), push nothing, comment nothing, and return outcome skipped: an approved PR keeps its approval.
 
-Return outcome (pushed | blocked), a short summary of what you changed or answered, and when blocked, why in one
+Return outcome (pushed | blocked | skipped), a short summary of what you changed or answered, and when blocked, why in one
 short sentence (at most 15 words).`;
   return runAgent<GreptileOutcome>(request, prompt, GREPTILE_SCHEMA);
 }
