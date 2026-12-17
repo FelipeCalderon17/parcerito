@@ -88,7 +88,7 @@ panel.addEventListener("close",()=>update());
 function bind(){
 document.querySelectorAll(".col .copy").forEach(b=>b.onclick=async()=>{
   const cards=[...b.closest(".col").querySelectorAll(".card[data-pr]")];
-  const text=cards.map(c=>`${c.dataset.title}: ${c.dataset.pr}`).join("\n");
+  const text=cards.map(c=>c.dataset.pr).join("\n");
   try{await navigator.clipboard.writeText(text);b.textContent=`Copied ${cards.length}`;}catch(e){b.textContent="Couldn't copy";}
   setTimeout(()=>b.textContent="Copy PRs",2000);
 });
