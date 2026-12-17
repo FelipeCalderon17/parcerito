@@ -804,8 +804,13 @@ export class Autopilot {
       await this.github(`repos/${pr.repo}/pulls/${pr.number}/merge`, { method: "PUT", body: { merge_method: "merge", sha: data.headRefOid } });
       this.jobs.save(job, "approved: merged");
       pr.checkedAt = undefined; // the next tick sees the merge and starts waiting on the deploy
-    } else if (step.kind === "conflict") {
-      await warn("conflict", `⚠️ <${pr.url}|The PR> for ${this.ref(job)} is approved but conflicts with main, so I can't merge it.`);
+    } else if (step.kind === "conflict" && pr.conflictHead !== data.headRefOid) {
+      // Resolving means a push, and a push dismisses the approval: the reviewer approves again, then it merges.
+      pr.conflictHead = data.headRefOid;
+      await this.queueReview(job, "ready_for_review", "merge conflict with main", { conflict: true });
+      await this.tellFelipe(
+        `🔀 <${pr.url}|The PR> for ${this.ref(job)} is approved but conflicts with main. Your Mac is merging main in; the push dismisses the approval, so it needs approving again before it merges.`,
+      );
     }
   }
 
@@ -855,11 +860,11 @@ export class Autopilot {
     await this.queueReview(job, job.state, feedback.reviewers.join(", "));
   }
 
-  private async queueReview(job: PromptJob, resumeState: JobState, reviewers: string): Promise<void> {
+  private async queueReview(job: PromptJob, resumeState: JobState, reviewers: string, extra: Partial<JobRequest> = {}): Promise<void> {
     const r = (job.review ??= { rounds: 0 });
     r.rounds += 1;
     r.resumeState = resumeState;
-    await this.queueStep(job, "review", { prUrl: job.pr?.url, worktree: job.fix?.worktree, reviewers });
+    await this.queueStep(job, "review", { prUrl: job.pr?.url, worktree: job.fix?.worktree, reviewers, ...extra });
     r.handledAt = stepQueuedAt(job);
     this.jobs.save(job);
   }

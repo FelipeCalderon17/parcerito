@@ -183,6 +183,8 @@ export interface JobRequest {
   greptileScore?: number;
   /** Who left the unresolved review feedback (review step). */
   reviewers?: string;
+  /** Review step for a PR that conflicts with main: merge main in and resolve, nothing else. */
+  conflict?: boolean;
   /** field_feedback ids when the job comes from form review feedback: the worker reads their text from prod. */
   feedbackIds?: string[];
 }

@@ -87,6 +87,8 @@ export interface PromptJob {
     branchUpdatedAt?: string;
     /** Set once Felipe was told why an approved PR can't be merged, so he's told once per reason. */
     mergeWarned?: string;
+    /** The head commit a conflict round was queued for, so one conflict gets one round. */
+    conflictHead?: string;
   };
   /** Reviewer feedback rounds: feedback newer than handledAt queues a /pr-code-review round on the Mac. */
   review?: { rounds: number; handledAt?: string; polledAt?: string; resumeState?: JobState };

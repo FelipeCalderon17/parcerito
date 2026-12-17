@@ -123,7 +123,9 @@ async function pass(dm: string): Promise<void> {
     .reverse(); // oldest first
   // Cleanups need neither SSO nor prod: run them right away.
   for (const request of requests.filter(isCleanup)) await cleanup(dm, request);
-  const steps = requests.filter((m) => !isCleanup(m));
+  // PRs closest to merging go first (review and Greptile rounds, conflicts), then fixes, then new issues.
+  const rank = (m: DmMessage) => ({ review: 0, greptile: 1, fix: 2 } as Record<string, number>)[(m.metadata!.event_payload as unknown as JobRequest).step] ?? 3;
+  const steps = requests.filter((m) => !isCleanup(m)).sort((a, b) => rank(a) - rank(b));
   if (steps.length === 0) return;
 
   if (!(await ssoValid())) {
@@ -450,8 +452,26 @@ short sentence (at most 15 words).`;
   return runAgent<GreptileOutcome>(request, prompt, GREPTILE_SCHEMA);
 }
 
+/** An approved PR that conflicts with main: merge main in, resolve, push. No other change. */
+async function mergeMain(request: JobRequest): Promise<GreptileOutcome> {
+  const prompt = `Unattended run for parcerito's prompt-issue autopilot. ${request.prUrl} is approved but conflicts with main.
+Work in the existing worktree ${request.worktree ?? `for branch ${request.branch}`}. Fetch origin, merge origin/main into
+the branch (a merge commit, never a rebase or force push) and resolve the conflicts: keep everything main added and
+keep this PR's change on top of it. Change nothing else. Re-run the relevant jest suites, biome on the touched files
+and \`pnpm typecheck\`; if a prompt file conflicted, re-run \`evals.sh check\` with the merged text. Push, then comment
+"@greptile please review." on the PR.
+${SHIP_RULES(true)}
+Stop with outcome blocked (and say why) when main already contains this PR's change, or the two sides contradict each
+other so that keeping both needs a ruling.
+
+Return outcome (pushed | blocked), a short summary of how you resolved it, and when blocked, why in one short
+sentence (at most 15 words).`;
+  return runAgent<GreptileOutcome>(request, prompt, GREPTILE_SCHEMA);
+}
+
 /** One reviewer round: /pr-code-review handles a person's unresolved comments on the PR, then pushes. */
 async function review(request: JobRequest): Promise<GreptileOutcome> {
+  if (request.conflict) return mergeMain(request);
   const prompt = `/pr-code-review ${request.prUrl}
 
 Unattended run for parcerito's prompt-issue autopilot. This is my own PR (Felipe's), so take the Author Response route:
