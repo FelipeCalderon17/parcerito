@@ -729,9 +729,11 @@ export class Autopilot {
     await this.notify(`🔁 Greptile round ${job.greptile.rounds} pushed, review requested again: ${this.ref(job)}`, result.summary);
   }
 
-  private async github<T>(pathname: string): Promise<T> {
+  private async github<T>(pathname: string, init?: { method: string; body: unknown }): Promise<T> {
     const res = await fetch(`https://api.github.com/${pathname}`, {
+      method: init?.method ?? "GET",
       headers: { Authorization: `Bearer ${this.config.GH_TOKEN}`, Accept: "application/vnd.github+json" },
+      ...(init ? { body: JSON.stringify(init.body) } : {}),
     });
     if (!res.ok) throw new Error(`GitHub ${pathname}: HTTP ${res.status}`);
     return (await res.json()) as T;
@@ -757,6 +759,8 @@ export class Autopilot {
       job.state = "merged";
       this.jobs.save(job, `merged ${data.merge_commit_sha.slice(0, 8)}`);
       await this.tellFelipe(`🔀 <${pr.url}|The PR> for ${this.ref(job)} is merged. I'll tell the reporter once it's live in prod.`);
+    } else if (data.state === "open" && job.state === "ready_for_review") {
+      await this.autoMerge(job);
     } else if (data.state === "closed") {
       if (await this.followReplacement(job, data.head.sha)) return;
       job.state = "pr_closed";
@@ -764,6 +768,73 @@ export class Autopilot {
       await this.queueCleanup(job);
       await this.tellFelipe(`🚫 <${pr.url}|The PR> for ${this.ref(job)} was closed without merging. I'm leaving the thread and Linear as they are.`);
     }
+  }
+
+  /**
+   * An approved PR at Greptile 5/5 merges itself: threads the approval answered get resolved, a branch behind main
+   * is updated through GitHub (a merge from main, not a push of new work), and once checks pass it merges.
+   */
+  private async autoMerge(job: PromptJob): Promise<void> {
+    const pr = job.pr!;
+    const me = (this.ghLogin ??= (await this.github<{ login: string }>("user")).login);
+    const data = await this.mergeData(pr.repo, pr.number);
+    const step = mergeStep(data, me);
+    const warn = async (reason: string, text: string) => {
+      if (pr.mergeWarned === reason) return;
+      pr.mergeWarned = reason;
+      this.jobs.save(job);
+      await this.tellFelipe(text);
+    };
+    if (step.kind === "wait") {
+      // An update from main that cost the approval: say so once, since a person has to approve again.
+      if (step.why === "not_approved" && pr.branchUpdatedAt && data.reviews.nodes.some((r) => r.state === "DISMISSED")) {
+        await warn("dismissed", `⚠️ Updating <${pr.url}|the PR> with main dismissed its approval: ${this.ref(job)} needs approving again.`);
+      }
+      return;
+    }
+    if (step.kind === "resolve") {
+      for (const id of step.threadIds) await this.graphql(`mutation ($id: ID!) { resolveReviewThread(input: { threadId: $id }) { thread { id } } }`, { id });
+      this.jobs.save(job, `resolved ${step.threadIds.length} answered review thread(s)`);
+    } else if (step.kind === "update") {
+      await this.github(`repos/${pr.repo}/pulls/${pr.number}/update-branch`, { method: "PUT", body: { expected_head_sha: data.headRefOid } });
+      pr.branchUpdatedAt = new Date().toISOString();
+      this.jobs.save(job, "approved: updated the branch with main");
+    } else if (step.kind === "merge") {
+      await this.github(`repos/${pr.repo}/pulls/${pr.number}/merge`, { method: "PUT", body: { merge_method: "merge", sha: data.headRefOid } });
+      this.jobs.save(job, "approved: merged");
+      pr.checkedAt = undefined; // the next tick sees the merge and starts waiting on the deploy
+    } else if (step.kind === "conflict") {
+      await warn("conflict", `⚠️ <${pr.url}|The PR> for ${this.ref(job)} is approved but conflicts with main, so I can't merge it.`);
+    }
+  }
+
+  /** What auto-merge needs: approval, merge state, head commit, threads and reviews. */
+  private async mergeData(repo: string, number: number): Promise<MergeData> {
+    const [owner, name] = repo.split("/");
+    const data = await this.graphql<{ repository?: { pullRequest?: MergeData } }>(
+      `query ($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) {
+        pullRequest(number: $number) {
+          reviewDecision mergeStateStatus headRefOid
+          reviewThreads(first: 100) { nodes { id isResolved comments(first: 50) { nodes { author { login __typename } createdAt } } } }
+          reviews(last: 50) { nodes { author { login __typename } state body submittedAt } }
+        } } }`,
+      { owner, name, number },
+    );
+    const pull = data.repository?.pullRequest;
+    if (!pull) throw new Error("GitHub GraphQL: no pull request in the answer");
+    return pull;
+  }
+
+  private async graphql<T = unknown>(query: string, variables: Record<string, unknown>): Promise<T> {
+    const res = await fetch("https://api.github.com/graphql", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${this.config.GH_TOKEN}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ query, variables }),
+    });
+    if (!res.ok) throw new Error(`GitHub GraphQL: HTTP ${res.status}`);
+    const body = (await res.json()) as { data?: T; errors?: { message: string }[] };
+    if (body.errors?.length) throw new Error(`GitHub GraphQL: ${body.errors[0]!.message}`);
+    return body.data as T;
   }
 
   /**
@@ -1254,6 +1325,55 @@ export function pendingReviewFeedback(data: ReviewData, me: string): { reviewers
     reviewers: [...new Set(items.map((i) => `@${i.login}`))],
     latestAt: items.map((i) => i.at).sort().at(-1)!,
   };
+}
+
+export interface MergeData extends ReviewData {
+  reviewDecision: string | null;
+  mergeStateStatus: string;
+  headRefOid: string;
+  reviewThreads: { nodes: { id: string; isResolved: boolean; comments: { nodes: { author: ReviewAuthor | null; createdAt: string }[] } }[] };
+}
+
+export type MergeStep =
+  | { kind: "wait"; why: "not_approved" | "feedback" | "checks" }
+  | { kind: "resolve"; threadIds: string[] }
+  | { kind: "update" }
+  | { kind: "merge" }
+  | { kind: "conflict" };
+
+/**
+ * The next auto-merge step for an approved PR. Threads a person still waits on are left to the review step; threads
+ * whose last word is ours or a bot's, from before the latest approval, count as answered and get resolved (the repo
+ * requires resolved threads to merge).
+ */
+export function mergeStep(data: MergeData, me: string): MergeStep {
+  if (data.reviewDecision !== "APPROVED") return { kind: "wait", why: "not_approved" };
+  const approvedAt = data.reviews.nodes
+    .filter((r) => r.state === "APPROVED" && r.submittedAt && isPerson(r.author, me))
+    .map((r) => r.submittedAt!)
+    .sort()
+    .at(-1);
+  if (!approvedAt) return { kind: "wait", why: "not_approved" };
+  const feedback = pendingReviewFeedback(data, me);
+  if (feedback && feedback.latestAt > approvedAt) return { kind: "wait", why: "feedback" };
+  const answered = data.reviewThreads.nodes.filter((t) => {
+    const last = t.comments.nodes.at(-1);
+    return !t.isResolved && last && !isPerson(last.author, me) && last.createdAt < approvedAt;
+  });
+  if (data.reviewThreads.nodes.some((t) => !t.isResolved && !answered.includes(t))) return { kind: "wait", why: "feedback" };
+  if (answered.length) return { kind: "resolve", threadIds: answered.map((t) => t.id) };
+  switch (data.mergeStateStatus) {
+    case "BEHIND":
+      return { kind: "update" };
+    case "CLEAN":
+    case "HAS_HOOKS":
+    case "UNSTABLE":
+      return { kind: "merge" };
+    case "DIRTY":
+      return { kind: "conflict" };
+    default:
+      return { kind: "wait", why: "checks" };
+  }
 }
 
 /** The Linear id in a Linear branch name ("felipe/eng-4420-some-title" → "ENG-4420"), if there is one. */

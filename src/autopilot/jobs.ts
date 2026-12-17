@@ -83,6 +83,10 @@ export interface PromptJob {
     checkedAt?: string;
     /** Set once Felipe was told the deploy failed or can't be seen, so he's told once. */
     deployWarnedAt?: string;
+    /** When the bot last asked GitHub to update the branch with main (auto-merge). */
+    branchUpdatedAt?: string;
+    /** Set once Felipe was told why an approved PR can't be merged, so he's told once per reason. */
+    mergeWarned?: string;
   };
   /** Reviewer feedback rounds: feedback newer than handledAt queues a /pr-code-review round on the Mac. */
   review?: { rounds: number; handledAt?: string; polledAt?: string; resumeState?: JobState };

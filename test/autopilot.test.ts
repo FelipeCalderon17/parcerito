@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it, test } from "node:test";
-import { answersSettled, deployVerdict, fixContext, inParallel, parseDeployMessages, latestGreptileVerdict, parsePrUrl, stepQueuedAt, linearIdFromBranch, pendingReviewFeedback, pickIssue, reminderDue, reporterOf } from "../src/autopilot/index.js";
+import { answersSettled, deployVerdict, fixContext, mergeStep, type MergeData, inParallel, parseDeployMessages, latestGreptileVerdict, parsePrUrl, stepQueuedAt, linearIdFromBranch, pendingReviewFeedback, pickIssue, reminderDue, reporterOf } from "../src/autopilot/index.js";
 import { ago, renderBoard, stateLabel } from "../src/autopilot/dashboard.js";
 import { FYI_BY_EHR, greptileScore, renderQuestions } from "../src/autopilot/questions.js";
 import { autopilotSince, ehrFromChannel, JobStore, parsePermalink, type PromptJob } from "../src/autopilot/jobs.js";
@@ -304,4 +304,32 @@ test("pendingReviewFeedback: an approval's body counts unless it's a bare approv
   assert.equal(pendingReviewFeedback(review("Approved."), "me"), undefined);
   assert.equal(pendingReviewFeedback(review("LGTM 👍"), "me"), undefined);
   assert.deepEqual(pendingReviewFeedback(review("Approved, but rename the helper."), "me")?.reviewers, ["@carvares"]);
+});
+
+describe("mergeStep", () => {
+  const person = (login: string) => ({ login, __typename: "User" });
+  const base = (over: Partial<MergeData> = {}): MergeData => ({
+    reviewDecision: "APPROVED",
+    mergeStateStatus: "CLEAN",
+    headRefOid: "abc",
+    reviewThreads: { nodes: [] },
+    reviews: { nodes: [{ author: person("carvares"), state: "APPROVED", body: "Approved.", submittedAt: "2026-12-17T10:00:00Z" }] },
+    ...over,
+  });
+  it("waits without an approval", () => assert.deepEqual(mergeStep(base({ reviewDecision: "REVIEW_REQUIRED" }), "felipe"), { kind: "wait", why: "not_approved" }));
+  it("merges a clean approved PR", () => assert.equal(mergeStep(base(), "felipe").kind, "merge"));
+  it("updates a branch behind main", () => assert.equal(mergeStep(base({ mergeStateStatus: "BEHIND" }), "felipe").kind, "update"));
+  it("waits on checks while blocked", () => assert.deepEqual(mergeStep(base({ mergeStateStatus: "BLOCKED" }), "felipe"), { kind: "wait", why: "checks" }));
+  it("resolves threads we answered before the approval", () => {
+    const thread = { id: "T1", isResolved: false, comments: { nodes: [{ author: person("carvares"), createdAt: "2026-12-17T08:00:00Z" }, { author: person("felipe"), createdAt: "2026-12-17T09:00:00Z" }] } };
+    assert.deepEqual(mergeStep(base({ reviewThreads: { nodes: [thread] } }), "felipe"), { kind: "resolve", threadIds: ["T1"] });
+  });
+  it("leaves a thread the reviewer still waits on", () => {
+    const thread = { id: "T1", isResolved: false, comments: { nodes: [{ author: person("carvares"), createdAt: "2026-12-17T11:00:00Z" }] } };
+    assert.deepEqual(mergeStep(base({ reviewThreads: { nodes: [thread] } }), "felipe"), { kind: "wait", why: "feedback" });
+  });
+  it("doesn't count Felipe's own approval", () => {
+    const reviews = { nodes: [{ author: person("felipe"), state: "APPROVED", body: "", submittedAt: "2026-12-17T10:00:00Z" }] };
+    assert.deepEqual(mergeStep(base({ reviews }), "felipe"), { kind: "wait", why: "not_approved" });
+  });
 });
