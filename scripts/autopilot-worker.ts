@@ -50,6 +50,24 @@ const run = promisify(execFile);
 
 const log = (line: string) => console.log(`${new Date().toISOString()} ${line}`);
 
+/**
+ * A read-only prod query. The SSM tunnel drops now and then (or SSO lapses overnight): a refused or closed
+ * connection waits and tries again for about 20 minutes instead of failing the job.
+ */
+async function prodQuery(sql: string, timeoutMs: number): Promise<string> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return (await run(PROD_PSQL, ["-At", "-c", sql], { timeout: timeoutMs, maxBuffer: 64 * 1024 * 1024 })).stdout;
+    } catch (error) {
+      const text = error instanceof Error ? `${error.message} ${(error as { stderr?: string }).stderr ?? ""}` : String(error);
+      const connection = /connection refused|closed the connection|could not connect|timeout expired|tunnel|sso|token/i.test(text);
+      if (!connection || attempt >= 8) throw error;
+      log(`prod connection failed (attempt ${attempt}), retrying`);
+      await new Promise((resolve) => setTimeout(resolve, Math.min(attempt * 30_000, 5 * 60_000)));
+    }
+  }
+}
+
 interface DmMessage {
   ts: string;
   bot_id?: string;
@@ -291,7 +309,7 @@ async function feedbackFor(ids: string[], dir: string): Promise<string> {
       left join patient p on p.id = t.patient_id left join organization o on o.id = p.owner_organization_id
       left join ai_recommendation r on r.id = f.ai_recommendation_id
       where f.id in (${list})) x`;
-    const { stdout } = await run(PROD_PSQL, ["-At", "-c", sql], { timeout: 60 * 60_000, maxBuffer: 64 * 1024 * 1024 });
+    const stdout = await prodQuery(sql, 60 * 60_000);
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(file, stdout.trim() || "[]");
   }
@@ -327,7 +345,7 @@ async function pollFeedback(dm: string): Promise<void> {
     join task t on t.id = f.task_id left join patient p on p.id = t.patient_id
     where f.source = 'form_review' and fo.source in ('axxess', 'netsmart', 'kantime')
       and f.created_at > '${new Date(since).toISOString()}'::timestamptz) x`;
-  const { stdout } = await run(PROD_PSQL, ["-At", "-c", sql], { timeout: 30 * 60_000, maxBuffer: 64 * 1024 * 1024 });
+  const stdout = await prodQuery(sql, 30 * 60_000);
   const items = JSON.parse(stdout.trim() || "[]") as FeedbackItem[];
   if (items.length === 0) return;
   const res = await slack.chat.postMessage({
