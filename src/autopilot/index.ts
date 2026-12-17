@@ -598,8 +598,11 @@ export class Autopilot {
       job.greptile = { ...(job.greptile ?? { requestedAt: new Date().toISOString() }), rounds: (job.greptile?.rounds ?? 0) + 1 };
       await this.queueStep(job, "greptile", { prUrl: job.pr.url, worktree: job.fix?.worktree, greptileScore: job.greptile.score });
     } else if (job.state === "review_blocked" && job.pr) {
-      await say("Answering the reviewer again 🔁");
-      await this.queueReview(job, job.review?.resumeState ?? "pr_open", "the reviewer");
+      // A blocked conflict round runs again as a conflict round: autoMerge won't queue one for the same head twice.
+      const conflict = Boolean(job.pr.conflictHead);
+      await say(conflict ? "Resolving the merge conflict again 🔁" : "Answering the reviewer again 🔁");
+      if (conflict) await this.queueReview(job, job.review?.resumeState ?? "ready_for_review", "merge conflict with main", { conflict: true });
+      else await this.queueReview(job, job.review?.resumeState ?? "pr_open", "the reviewer");
     } else {
       await say(`Nothing to retry: it's at *${job.state.replaceAll("_", " ")}*.`);
     }

@@ -39,7 +39,7 @@ const slack = new WebClient(config.SLACK_BOT_TOKEN);
 const LIME_DIR = process.env.AUTOPILOT_LIME_DIR ?? path.join(os.homedir(), "Desktop/Lime");
 const WORK_DIR = path.join(LIME_DIR, "UTILS/autopilot");
 const POLL_MS = 60_000;
-const STEP_TIMEOUT_MS = { understand: 2 * 60 * 60_000, fix: 3 * 60 * 60_000, greptile: 90 * 60_000, review: 90 * 60_000 } as const;
+const STEP_TIMEOUT_MS = { understand: 2 * 60 * 60_000, fix: 3 * 60 * 60_000, greptile: 3 * 60 * 60_000, review: 3 * 60 * 60_000 } as const;
 const once = process.argv.includes("--once");
 const FEEDBACK_POLL_MS = 10 * 60_000;
 const PROD_PSQL = path.join(LIME_DIR, ".claude/skills/prod-issue-debug/scripts/prod-psql.sh");
@@ -398,7 +398,8 @@ open PRs" memory rule for this run only. Every other rule still holds: branch fr
 *_PROMPTS_VERSION, \`pnpm typecheck\` before every push, never --no-verify, lowercase commitlint subject, re-read the
 full staged diff before committing, PR body from the pr skill (Summary / Evidence / Merge Danger, visit ids only, no
 patient data), comment "@greptile please review." right after opening the PR. No Linear or Slack writes: the
-autopilot does those.`
+autopilot does those. Run \`evals.sh\`, jest and \`pnpm typecheck\` in the foreground (Bash timeout up to 7200000 ms) and wait
+for them, even when evals take an hour: never start them in the background, and never end the run while one is still going.`
     : `DRY RUN: do not commit, push or open a PR, and no Linear or Slack writes. Stop once everything is green and leave
 the worktree in place for Felipe to look at.`;
 
@@ -521,7 +522,8 @@ async function runAgent<T>(request: JobRequest, prompt: string, schema: unknown)
             ? []
             : ["Bash(git push:*)", "Bash(git commit:*)", "Bash(gh pr:*)", "Bash(gh api:*)"]),
         ],
-        env: { ...process.env, PROD_PULLS_DIR: pullsDir(request.key) },
+        // Evals run for up to an hour: a foreground Bash call may wait that long instead of the 10-minute default cap.
+        env: { ...process.env, PROD_PULLS_DIR: pullsDir(request.key), BASH_MAX_TIMEOUT_MS: String(2 * 60 * 60_000) },
         outputFormat: { type: "json_schema", schema: schema as Record<string, unknown> },
         abortController: controller,
       },
