@@ -3,8 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it, test } from "node:test";
-import { answersSettled, deployVerdict, fixContext, mergeStep, type MergeData, inParallel, parseDeployMessages, latestGreptileVerdict, parsePrUrl, stepQueuedAt, linearIdFromBranch, pendingReviewFeedback, pickIssue, reminderDue, reporterOf } from "../src/autopilot/index.js";
-import { ago, renderBoard, stateLabel } from "../src/autopilot/dashboard.js";
+import { answersSettled, approvalState, deployVerdict, fixContext, mergeStep, type MergeData, inParallel, parseDeployMessages, latestGreptileVerdict, parsePrUrl, stepQueuedAt, linearIdFromBranch, pendingReviewFeedback, pickIssue, reminderDue, reporterOf } from "../src/autopilot/index.js";
+import { ago, columnOf, renderBoard, stateLabel } from "../src/autopilot/dashboard.js";
 import { FYI_BY_EHR, greptileScore, renderQuestions } from "../src/autopilot/questions.js";
 import { autopilotSince, ehrFromChannel, JobStore, parsePermalink, type PromptJob } from "../src/autopilot/jobs.js";
 
@@ -230,6 +230,17 @@ describe("dashboard", () => {
   });
   const now = Date.parse("2026-12-15T12:00:00Z");
 
+  it("moves a PR whose approval was dismissed to Needs re-review, with a copy button", () => {
+    const pr = { url: "https://github.com/o/r/pull/7", number: 7, repo: "o/r" };
+    assert.equal(columnOf(job({ state: "pr_open", pr })), "PR & Greptile");
+    const moved = job({ state: "ready_for_review", pr: { ...pr, needsReapproval: true } });
+    assert.equal(columnOf(moved), "Needs re-review");
+    assert.equal(stateLabel(moved, now), "5/5 · needs approving again");
+    const html = renderBoard([moved], new Map(), now);
+    assert.match(html, /data-pr="https:\/\/github.com\/o\/r\/pull\/7"/);
+    assert.match(html, /Copy PRs/);
+  });
+
   it("puts each job in its column, escapes titles and hides dry-run Linear placeholders", () => {
     const html = renderBoard(
       [job({}), job({ key: "C1-2.2", state: "awaiting_approval", mode: "dry-run", linear: { identifier: "DRY-RUN-1", url: "https://linear.app/dry-run/DRY-RUN-1", action: "created" } })],
@@ -338,6 +349,10 @@ describe("mergeStep", () => {
       { author: person("carvares"), state: "DISMISSED", body: "", submittedAt: "2026-12-17T10:00:01Z" },
     ] };
     assert.deepEqual(mergeStep(base({ reviewDecision: null, reviews }), "felipe"), { kind: "wait", why: "not_approved" });
+  });
+  it("approvalState sees a dismissed approval with none standing", () => {
+    const reviews = { nodes: [{ author: person("joel"), state: "DISMISSED", body: "", submittedAt: "2026-12-17T10:00:00Z" }] };
+    assert.deepEqual(approvalState({ reviewThreads: { nodes: [] }, reviews }, "felipe"), { approvedAt: undefined, dismissed: true });
   });
   it("doesn't count Felipe's own approval", () => {
     const reviews = { nodes: [{ author: person("felipe"), state: "APPROVED", body: "", submittedAt: "2026-12-17T10:00:00Z" }] };

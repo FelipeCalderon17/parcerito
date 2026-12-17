@@ -86,6 +86,12 @@ async function act(j,a){
 }
 panel.addEventListener("close",()=>update());
 function bind(){
+document.querySelectorAll(".col .copy").forEach(b=>b.onclick=async()=>{
+  const cards=[...b.closest(".col").querySelectorAll(".card[data-pr]")];
+  const text=cards.map(c=>`${c.dataset.title}: ${c.dataset.pr}`).join("\n");
+  try{await navigator.clipboard.writeText(text);b.textContent=`Copied ${cards.length}`;}catch(e){b.textContent="Couldn't copy";}
+  setTimeout(()=>b.textContent="Copy PRs",2000);
+});
 document.querySelectorAll(".card[data-key]").forEach(c=>{
   c.addEventListener("click",e=>{if(!e.target.closest("a")) open(c.dataset.key)});
   c.addEventListener("keydown",e=>{if(e.key==="Enter") open(c.dataset.key)});

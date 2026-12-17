@@ -3,12 +3,24 @@ import fs from "node:fs";
 import http from "node:http";
 import { blockedReason, type JobState, type JobStore, type PromptJob } from "./jobs.js";
 
+const PR_STATES: JobState[] = ["pr_open", "queued_greptile", "greptile_blocked", "queued_review", "review_blocked", "ready_for_review"];
+
+/** An open PR whose approval a push dismissed (review round, conflict with main): it waits on the reviewer again. */
+const needsReReview = (job: PromptJob) => Boolean(job.pr?.needsReapproval) && PR_STATES.includes(job.state);
+
+/** The column a job's card goes in. */
+export function columnOf(job: PromptJob): string | undefined {
+  if (needsReReview(job)) return "Needs re-review";
+  return COLUMNS.find((c) => c.states.includes(job.state))?.title;
+}
+
 /** Board columns, left to right, and the job states each one holds. */
-export const COLUMNS: { title: string; hint: string; states: JobState[] }[] = [
+export const COLUMNS: { title: string; hint: string; states: JobState[]; copy?: boolean }[] = [
   { title: "Triage", hint: "picked up, reading the issue", states: ["picked_up", "linked", "queued_understand"] },
   { title: "Questions", hint: "your ok, then the reporter", states: ["awaiting_approval", "questions_previewed", "questions_posted", "answered"] },
   { title: "Fixing", hint: "evals red → green on the Mac", states: ["ready_to_fix", "queued_fix", "fix_previewed", "fix_blocked"] },
-  { title: "PR & Greptile", hint: "until 5/5", states: ["pr_open", "queued_greptile", "greptile_blocked", "queued_review", "review_blocked", "ready_for_review"] },
+  { title: "PR & Greptile", hint: "until 5/5, then merged once approved", states: PR_STATES, copy: true },
+  { title: "Needs re-review", hint: "a push dismissed the approval", states: [], copy: true },
   { title: "Merged", hint: "waiting for the prod deploy", states: ["merged"] },
   { title: "Live in prod", hint: "reporter told", states: ["closed"] },
   { title: "Parked", hint: "stopped, closed or failed", states: ["stopped", "pr_closed", "failed"] },
@@ -59,6 +71,7 @@ export function ago(iso: string, now: number): string {
 
 /** A queued step says whether the Mac is on it yet, and for how long. */
 export function stateLabel(job: PromptJob, now: number): string {
+  if (job.state === "ready_for_review" && job.pr?.needsReapproval) return "5/5 · needs approving again";
   const base = STATES[job.state].label;
   if (!job.state.startsWith("queued_")) return base;
   return job.startedAt ? `${base} · running ${ago(job.startedAt, now).replace(" ago", "")} on your Mac` : `${base} · in line for your Mac`;
@@ -82,7 +95,7 @@ function card(job: PromptJob, names: Map<string, string>, now: number): string {
   const last = job.log.at(-1);
   const why = blockedReason(job);
   const note = why ? `Why: ${why}` : last?.event;
-  return `<article class="card tone-${state.tone}" data-tone="${state.tone}" data-mode="${job.mode}" data-key="${esc(job.key)}" tabindex="0" aria-label="Open ${esc(job.title)}">
+  return `<article class="card tone-${state.tone}" data-tone="${state.tone}" data-mode="${job.mode}" data-key="${esc(job.key)}"${job.pr ? ` data-pr="${esc(job.pr.url)}" data-title="${esc(job.title)}"` : ""} tabindex="0" aria-label="Open ${esc(job.title)}">
   <div class="meta">${job.ehr ? `<span class="ehr">${esc(job.ehr)}</span>` : ""}<span>#${esc(job.channelName)}</span>${
     job.mode === "dry-run" ? `<span class="dry" title="Nothing posted to the channel or Linear">dry run</span>` : ""
   }</div>
@@ -173,11 +186,13 @@ export function renderBoard(jobs: PromptJob[], names: Map<string, string>, now =
   const active = visible.filter((j) => !["closed", "stopped", "pr_closed", "failed"].includes(j.state)).length;
   const columns = COLUMNS.map((col) => {
     const cards = visible
-      .filter((j) => col.states.includes(j.state))
+      .filter((j) => columnOf(j) === col.title)
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
       .map((j) => card(j, names, now));
     return `<section class="col${col.title === "Parked" ? " parked" : ""}">
-  <header><h2>${col.title}</h2><span class="n">${cards.length}</span></header>
+  <header><h2>${col.title}</h2><span class="n">${cards.length}</span>${
+    col.copy && cards.length ? `<button class="copy" type="button" title="Copy every PR in this column as a list">Copy PRs</button>` : ""
+  }</header>
   <p class="hint">${col.hint}</p>
   <div class="cards">${cards.join("") || `<div class="empty">—</div>`}</div>
 </section>`;
@@ -217,6 +232,8 @@ border-radius:999px;padding:6px 12px;cursor:pointer;transition:.15s}
 .col.parked header{border-top-color:var(--idle)}
 .col h2{margin:0;font:400 24px/1.1 "Instrument Serif",serif}
 .n{font:12px "JetBrains Mono",monospace;color:var(--mute)}
+.copy{margin-left:auto;background:none;border:1px solid var(--line);border-radius:999px;padding:2px 10px;font:12px "JetBrains Mono",monospace;color:var(--mute);cursor:pointer}
+.copy:hover{border-color:var(--ink);color:var(--ink)}
 .hint{margin:2px 0 12px;color:var(--mute);font-size:12px}
 .cards{display:flex;flex-direction:column;gap:10px}
 .empty{color:var(--line);font:28px "Instrument Serif",serif;padding:4px 2px}

@@ -89,6 +89,8 @@ export interface PromptJob {
     mergeWarned?: string;
     /** The head commit a conflict round was queued for, so one conflict gets one round. */
     conflictHead?: string;
+    /** A push (review round, conflict fix) dismissed the approval: the board shows it under "Needs re-review". */
+    needsReapproval?: boolean;
   };
   /** Reviewer feedback rounds: feedback newer than handledAt queues a /pr-code-review round on the Mac. */
   review?: { rounds: number; handledAt?: string; polledAt?: string; resumeState?: JobState };

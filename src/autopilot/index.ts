@@ -786,6 +786,7 @@ export class Autopilot {
       this.jobs.save(job);
       await this.tellFelipe(text);
     };
+    this.syncReapproval(job, data, me);
     if (step.kind === "wait") {
       // An update from main that cost the approval: say so once, since a person has to approve again.
       if (step.why === "not_approved" && pr.branchUpdatedAt && data.reviews.nodes.some((r) => r.state === "DISMISSED")) {
@@ -807,11 +808,22 @@ export class Autopilot {
     } else if (step.kind === "conflict" && pr.conflictHead !== data.headRefOid) {
       // Resolving means a push, and a push dismisses the approval: the reviewer approves again, then it merges.
       pr.conflictHead = data.headRefOid;
+      pr.needsReapproval = true;
       await this.queueReview(job, "ready_for_review", "merge conflict with main", { conflict: true });
       await this.tellFelipe(
         `🔀 <${pr.url}|The PR> for ${this.ref(job)} is approved but conflicts with main. Your Mac is merging main in; the push dismisses the approval, so it needs approving again before it merges.`,
       );
     }
+  }
+
+  /** Keeps the "Needs re-review" flag in step with GitHub: a dismissed approval and no current one. */
+  private syncReapproval(job: PromptJob, data: ReviewData, me: string): void {
+    if (!job.pr) return;
+    const { approvedAt, dismissed } = approvalState(data, me);
+    const needs = !approvedAt && dismissed;
+    if (Boolean(job.pr.needsReapproval) === needs) return;
+    job.pr.needsReapproval = needs;
+    this.jobs.save(job, needs ? "approval dismissed: needs re-review" : "approved again");
   }
 
   /** What auto-merge needs: approval, merge state, head commit, threads and reviews. */
@@ -855,7 +867,9 @@ export class Autopilot {
     r.polledAt = new Date().toISOString();
     this.jobs.save(job);
     const me = (this.ghLogin ??= (await this.github<{ login: string }>("user")).login);
-    const feedback = pendingReviewFeedback(await this.reviewData(pr.repo, pr.number), me);
+    const data = await this.reviewData(pr.repo, pr.number);
+    this.syncReapproval(job, data, me);
+    const feedback = pendingReviewFeedback(data, me);
     if (!feedback || (r.handledAt && feedback.latestAt <= r.handledAt)) return;
     await this.queueReview(job, job.state, feedback.reviewers.join(", "));
   }
@@ -888,7 +902,13 @@ export class Autopilot {
       this.jobs.save(job);
       return;
     }
-    // The round pushed and asked Greptile again, so the job goes back to waiting on its score.
+    // The round pushed and asked Greptile again, so the job goes back to waiting on its score. A push on an approved
+    // PR dismisses the approval: the card moves to "Needs re-review".
+    if (job.pr) {
+      const me = (this.ghLogin ??= (await this.github<{ login: string }>("user")).login);
+      const data = await this.mergeData(job.pr.repo, job.pr.number).catch(() => undefined);
+      if (data?.reviews.nodes.some((rv) => rv.state === "DISMISSED" && isPerson(rv.author, me))) job.pr.needsReapproval = true;
+    }
     job.state = "pr_open";
     job.greptile = { ...(job.greptile ?? { rounds: 1 }), requestedAt: stepQueuedAt(job), polledAt: undefined };
     this.jobs.save(job, `review round ${r.rounds} done`);
@@ -1344,6 +1364,24 @@ export interface MergeData extends ReviewData {
   reviewThreads: { nodes: { id: string; isResolved: boolean; comments: { nodes: { author: ReviewAuthor | null; createdAt: string }[] } }[] };
 }
 
+/**
+ * Each person's latest verdict: approvedAt is the newest standing approval (none if anyone requests changes);
+ * dismissed says a push threw an approval away.
+ */
+export function approvalState(data: ReviewData, me: string): { approvedAt?: string; dismissed: boolean } {
+  const latest = new Map<string, { state: string; at: string }>();
+  for (const r of data.reviews.nodes) {
+    if (!r.submittedAt || !isPerson(r.author, me) || !["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(r.state)) continue;
+    const prev = latest.get(r.author.login);
+    if (!prev || r.submittedAt > prev.at) latest.set(r.author.login, { state: r.state, at: r.submittedAt });
+  }
+  const verdicts = [...latest.values()];
+  const dismissed = data.reviews.nodes.some((r) => r.state === "DISMISSED" && isPerson(r.author, me));
+  if (verdicts.some((v) => v.state === "CHANGES_REQUESTED")) return { dismissed };
+  const approvedAt = verdicts.filter((v) => v.state === "APPROVED").map((v) => v.at).sort().at(-1);
+  return { approvedAt, dismissed };
+}
+
 export type MergeStep =
   | { kind: "wait"; why: "not_approved" | "feedback" | "checks" }
   | { kind: "resolve"; threadIds: string[] }
@@ -1360,18 +1398,7 @@ export function mergeStep(data: MergeData, me: string): MergeStep {
   // GitHub leaves reviewDecision empty while review threads are open, so the approval comes from the reviews: each
   // person's latest verdict, where a dismissed approval doesn't count.
   if (data.reviewDecision === "CHANGES_REQUESTED" || data.reviewDecision === "REVIEW_REQUIRED") return { kind: "wait", why: "not_approved" };
-  const latest = new Map<string, { state: string; at: string }>();
-  for (const r of data.reviews.nodes) {
-    if (!r.submittedAt || !isPerson(r.author, me) || !["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(r.state)) continue;
-    const prev = latest.get(r.author.login);
-    if (!prev || r.submittedAt > prev.at) latest.set(r.author.login, { state: r.state, at: r.submittedAt });
-  }
-  if ([...latest.values()].some((v) => v.state === "CHANGES_REQUESTED")) return { kind: "wait", why: "not_approved" };
-  const approvedAt = [...latest.values()]
-    .filter((v) => v.state === "APPROVED")
-    .map((v) => v.at)
-    .sort()
-    .at(-1);
+  const { approvedAt } = approvalState(data, me);
   if (!approvedAt) return { kind: "wait", why: "not_approved" };
   const feedback = pendingReviewFeedback(data, me);
   if (feedback && feedback.latestAt > approvedAt) return { kind: "wait", why: "feedback" };
