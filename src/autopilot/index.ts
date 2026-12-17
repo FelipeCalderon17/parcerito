@@ -4,7 +4,7 @@ import { type LinkedIssue, LinearClient } from "../agenda/linear.js";
 import type { Config } from "../config.js";
 import { chunkMessage } from "../slack-format.js";
 import { nextFeedbackJob, planFeedback } from "./feedback.js";
-import { ehrFromChannel, type JobState, JobStore, type PromptJob, STOPPED_WHY } from "./jobs.js";
+import { ehrFromChannel, firstSentence, type JobState, JobStore, type PromptJob, STOPPED_WHY } from "./jobs.js";
 import {
   chartUrl,
   FEEDBACK_EVENT,
@@ -715,7 +715,7 @@ export class Autopilot {
   private async onGreptileHandled(job: PromptJob, result: GreptileOutcome, at: string): Promise<void> {
     if (result.outcome === "blocked" || !job.greptile) {
       job.state = "greptile_blocked";
-      job.blocked = result.why ?? "Greptile's comments need your call.";
+      job.blocked = result.why ?? firstSentence(result.summary);
       this.jobs.save(job, "greptile round blocked");
       job.noticeTs = await this.notify(
         `⚠️ Greptile round needs you on <${job.pr?.url}|the PR>: ${this.ref(job)}. Reply \`retry\` here to run another round.`,
@@ -893,7 +893,7 @@ export class Autopilot {
     }
     if (result.outcome === "blocked") {
       job.state = "review_blocked";
-      job.blocked = result.why ?? "The reviewer's comments need your call.";
+      job.blocked = result.why ?? firstSentence(result.summary);
       this.jobs.save(job, "review round blocked");
       job.noticeTs = await this.notify(
         `⚠️ The reviewer's comments on <${job.pr?.url}|the PR> need you: ${this.ref(job)}. Reply \`retry\` here to run another round.`,

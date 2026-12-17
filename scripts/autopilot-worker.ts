@@ -443,7 +443,8 @@ Read the PR's review bodies (pulls/N/reviews) and Greptile's summary and inline 
 wrong, reply on the thread with the evidence. Check Greptile's suggested code against the schema and prod before
 taking it. If you change a prompt, re-run \`evals.sh check\` with the final text and update the PR's Evidence.
 ${SHIP_RULES(true)}
-After pushing, rebase on origin/main if GitHub shows the PR behind or conflicting, then comment "@greptile please review."
+After pushing, comment "@greptile please review." Never rebase or merge main into the branch: parcerito updates it
+through GitHub once the PR is approved, and resolves conflicts in a step of its own.
 Stop with outcome blocked (and say why) when a comment needs a clinical ruling, a product decision, or a change much
 bigger than the PR.
 
@@ -481,7 +482,8 @@ bots; Greptile has its own rounds). Fix what's right with the smallest change an
 reply once with the evidence. Leave the reviewer's threads unresolved. If you change a prompt, re-run \`evals.sh check\`
 with the final text and update the PR's Evidence.
 ${SHIP_RULES(true)}
-After pushing, rebase on origin/main if GitHub shows the PR behind or conflicting, then comment "@greptile please review."
+After pushing, comment "@greptile please review." Never rebase or merge main into the branch: parcerito updates it
+through GitHub once the PR is approved, and resolves conflicts in a step of its own.
 Stop with outcome blocked (and say why) when a comment needs a clinical ruling, a product decision, or a change much
 bigger than the PR; answer nothing on the PR in that case. If no person left anything to answer (an approval's
 summary is not a request), push nothing, comment nothing, and return outcome skipped: an approved PR keeps its approval.

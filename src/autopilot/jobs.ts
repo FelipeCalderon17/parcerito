@@ -189,8 +189,9 @@ export function blockedReason(job: PromptJob): string | undefined {
   return stopped ? STOPPED_WHY[stopped] : undefined;
 }
 
-function firstSentence(text: string): string {
-  const line = text.split("\n")[0]!.trim();
+/** The first sentence of a write-up (without a leading "Blocked:"), at most 160 characters. */
+export function firstSentence(text: string): string {
+  const line = text.split("\n")[0]!.trim().replace(/^blocked:\s*/i, "");
   const sentence = line.match(/^.{1,160}?[.!?](\s|$)/)?.[0]?.trim() ?? line;
   return sentence.length > 160 ? `${sentence.slice(0, 157)}…` : sentence;
 }
