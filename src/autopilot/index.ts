@@ -95,12 +95,14 @@ export class Autopilot {
     this.ticking = true;
     try {
       await this.ingestFeedback().catch((error) => console.error("[autopilot] feedback intake failed", error));
-      await this.startFeedbackJob().catch((error) => console.error("[autopilot] feedback start failed", error));
+      if (!this.pausedNew) await this.startFeedbackJob().catch((error) => console.error("[autopilot] feedback start failed", error));
       for (const job of this.jobs.list()) {
         try {
           if (job.state.startsWith("queued_")) await this.collectResult(job);
           else if (job.state === "questions_posted") await this.remind(job);
-          else if (job.state === "answered" && answersSettled(job, Date.now())) await this.queueFix(job, "answered");
+          else if (job.state === "answered" && !this.pausedNew && answersSettled(job, Date.now())) await this.queueFix(job, "answered");
+          // A report picked up while paused waits here until the pause ends.
+          else if (job.state === "linked" && !this.pausedNew) await this.queueStep(job, "understand");
           if (job.state === "pr_open") await this.pollGreptile(job);
           if (["pr_open", "ready_for_review"].includes(job.state)) await this.pollReviews(job);
           // Every tick, not every 5 minutes: main moves often, and the repo only merges branches that are up to date.
@@ -118,6 +120,11 @@ export class Autopilot {
 
   get enabled(): boolean {
     return this.config.AUTOPILOT_MODE !== "off";
+  }
+
+  /** Paused: PRs keep moving, nothing new starts. */
+  get pausedNew(): boolean {
+    return this.config.AUTOPILOT_PAUSE_NEW === "on";
   }
 
   get dryRun(): boolean {
@@ -215,7 +222,7 @@ export class Autopilot {
       console.error(`[autopilot] ${key} failed`, error);
     }
     await this.report(job);
-    if (job.state === "linked") await this.queueStep(job, "understand");
+    if (job.state === "linked" && !this.pausedNew) await this.queueStep(job, "understand");
     return job;
   }
 

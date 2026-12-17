@@ -125,7 +125,12 @@ async function pass(dm: string): Promise<void> {
   for (const request of requests.filter(isCleanup)) await cleanup(dm, request);
   // PRs closest to merging go first (review and Greptile rounds, conflicts), then fixes, then new issues.
   const rank = (m: DmMessage) => ({ review: 0, greptile: 1, fix: 2 } as Record<string, number>)[(m.metadata!.event_payload as unknown as JobRequest).step] ?? 3;
-  const steps = requests.filter((m) => !isCleanup(m)).sort((a, b) => rank(a) - rank(b));
+  // Paused (the file exists): only PR steps run; understand and fix requests wait in the DM.
+  const paused = fs.existsSync(path.join(WORK_DIR, "paused"));
+  const steps = requests
+    .filter((m) => !isCleanup(m))
+    .filter((m) => !paused || rank(m) < 2)
+    .sort((a, b) => rank(a) - rank(b));
   if (steps.length === 0) return;
 
   if (!(await ssoValid())) {

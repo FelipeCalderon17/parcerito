@@ -61,6 +61,8 @@ const schema = z.object({
   // links or creates the Linear issue, asks the questions, fixes, opens the PR and closes the loop (see README).
   // dry-run: nothing is posted to channels or written to Linear (DMed to you instead); fixes still open real PRs.
   AUTOPILOT_MODE: z.enum(["off", "dry-run", "live"]).default("off"),
+  // "on": no new work starts (new reports, feedback fields, fixes); PRs keep going (review, Greptile, merge).
+  AUTOPILOT_PAUSE_NEW: z.enum(["on", "off"]).default("off"),
   // Channel names (no #) the autopilot ignores, e.g. internal team channels.
   AUTOPILOT_EXCLUDE_CHANNELS: list,
   // Job keys (<channel id>-<thread ts>) to send live at startup while the rest stays in dry-run.
