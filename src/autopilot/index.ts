@@ -103,6 +103,8 @@ export class Autopilot {
           else if (job.state === "answered" && answersSettled(job, Date.now())) await this.queueFix(job, "answered");
           if (job.state === "pr_open") await this.pollGreptile(job);
           if (["pr_open", "ready_for_review"].includes(job.state)) await this.pollReviews(job);
+          // Every tick, not every 5 minutes: main moves often, and the repo only merges branches that are up to date.
+          if (job.state === "ready_for_review") await this.autoMerge(job);
           if (["pr_open", "ready_for_review", "greptile_blocked", "review_blocked"].includes(job.state)) await this.pollMerge(job);
           else if (job.state === "merged") await this.pollDeploy(job);
         } catch (error) {
@@ -759,8 +761,6 @@ export class Autopilot {
       job.state = "merged";
       this.jobs.save(job, `merged ${data.merge_commit_sha.slice(0, 8)}`);
       await this.tellFelipe(`🔀 <${pr.url}|The PR> for ${this.ref(job)} is merged. I'll tell the reporter once it's live in prod.`);
-    } else if (data.state === "open" && job.state === "ready_for_review") {
-      await this.autoMerge(job);
     } else if (data.state === "closed") {
       if (await this.followReplacement(job, data.head.sha)) return;
       job.state = "pr_closed";
@@ -775,7 +775,8 @@ export class Autopilot {
    * is updated through GitHub (a merge from main, not a push of new work), and once checks pass it merges.
    */
   private async autoMerge(job: PromptJob): Promise<void> {
-    const pr = job.pr!;
+    const pr = job.pr;
+    if (!pr) return;
     const me = (this.ghLogin ??= (await this.github<{ login: string }>("user")).login);
     const data = await this.mergeData(pr.repo, pr.number);
     const step = mergeStep(data, me);
