@@ -2,15 +2,39 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import { blockedReason, type JobState, type JobStore, type PromptJob } from "./jobs.js";
+import type { StopKind } from "./questions.js";
 
 const PR_STATES: JobState[] = ["pr_open", "queued_greptile", "greptile_blocked", "queued_review", "review_blocked", "ready_for_review"];
 
 /** An open PR whose approval a push dismissed (review round, conflict with main): it waits on the reviewer again. */
 const needsReReview = (job: PromptJob) => Boolean(job.pr?.needsReapproval) && PR_STATES.includes(job.state);
 
+/** A stopped fix's column, by why it stopped; "other" stays in Fixing as Fix blocked. */
+const STOP_COLUMNS: Partial<Record<StopKind, string>> = {
+  already_fixed: "Already solved",
+  duplicate: "Already solved",
+  ai_right: "AI was right",
+  needs_answer: "Waiting on clinical answer",
+};
+
+/** A stopped fix's label and whose move it is, by why it stopped. */
+const STOPPED: Partial<Record<StopKind, { label: string; tone: Tone }>> = {
+  already_fixed: { label: "Already fixed on main", tone: "good" },
+  duplicate: { label: "Covered by another issue", tone: "idle" },
+  ai_right: { label: "AI was right", tone: "idle" },
+  needs_answer: { label: "Waiting on clinical answer", tone: "them" },
+};
+
+const stopped = (job: PromptJob) => (job.state === "fix_blocked" && job.fix?.stopKind ? STOPPED[job.fix.stopKind] : undefined);
+
+/** Whose move it is on a card. */
+export const toneOf = (job: PromptJob): Tone => stopped(job)?.tone ?? STATES[job.state].tone;
+
 /** The column a job's card goes in. */
 export function columnOf(job: PromptJob): string | undefined {
   if (needsReReview(job)) return "Needs re-review";
+  const stopColumn = job.state === "fix_blocked" && job.fix?.stopKind ? STOP_COLUMNS[job.fix.stopKind] : undefined;
+  if (stopColumn) return stopColumn;
   return COLUMNS.find((c) => c.states.includes(job.state))?.title;
 }
 
@@ -19,10 +43,13 @@ export const COLUMNS: { title: string; hint: string; states: JobState[]; copy?: 
   { title: "Triage", hint: "picked up, reading the issue", states: ["picked_up", "linked", "queued_understand"] },
   { title: "Questions", hint: "your ok, then the reporter", states: ["awaiting_approval", "questions_previewed", "questions_posted", "answered"] },
   { title: "Fixing", hint: "evals red → green on the Mac", states: ["ready_to_fix", "queued_fix", "fix_previewed", "fix_blocked"] },
+  { title: "Waiting on clinical answer", hint: "a ruling is missing, nothing to build yet", states: [] },
   { title: "PR & Greptile", hint: "until 5/5, then merged once approved", states: PR_STATES, copy: true },
   { title: "Needs re-review", hint: "a push dismissed the approval", states: [], copy: true },
   { title: "Merged", hint: "waiting for the prod deploy", states: ["merged"] },
   { title: "Live in prod", hint: "reporter told", states: ["closed"] },
+  { title: "Already solved", hint: "main already fixes it, or another issue does", states: [] },
+  { title: "AI was right", hint: "nothing to fix", states: [] },
   { title: "Parked", hint: "stopped, closed or failed", states: ["stopped", "pr_closed", "failed"] },
 ];
 
@@ -72,13 +99,15 @@ export function ago(iso: string, now: number): string {
 /** A queued step says whether the Mac is on it yet, and for how long. */
 export function stateLabel(job: PromptJob, now: number): string {
   if (job.state === "ready_for_review" && job.pr?.needsReapproval) return "5/5 · needs approving again";
+  const stop = stopped(job);
+  if (stop) return job.fix?.fixedBy ? `${stop.label} · ${job.fix.fixedBy}` : stop.label;
   const base = STATES[job.state].label;
   if (!job.state.startsWith("queued_")) return base;
   return job.startedAt ? `${base} · running ${ago(job.startedAt, now).replace(" ago", "")} on your Mac` : `${base} · in line for your Mac`;
 }
 
 function card(job: PromptJob, names: Map<string, string>, now: number): string {
-  const state = STATES[job.state];
+  const tone = toneOf(job);
   const reporter = job.feedback
     ? `${job.feedback.items.length} form review feedback`
     : job.reporterId
@@ -95,7 +124,7 @@ function card(job: PromptJob, names: Map<string, string>, now: number): string {
   const last = job.log.at(-1);
   const why = blockedReason(job);
   const note = why ? `Why: ${why}` : last?.event;
-  return `<article class="card tone-${state.tone}" data-tone="${state.tone}" data-mode="${job.mode}" data-key="${esc(job.key)}"${job.pr ? ` data-pr="${esc(job.pr.url)}" data-title="${esc(job.title)}"` : ""} tabindex="0" aria-label="Open ${esc(job.title)}">
+  return `<article class="card tone-${tone}" data-tone="${tone}" data-mode="${job.mode}" data-key="${esc(job.key)}"${job.pr ? ` data-pr="${esc(job.pr.url)}" data-title="${esc(job.title)}"` : ""} tabindex="0" aria-label="Open ${esc(job.title)}">
   <div class="meta">${job.ehr ? `<span class="ehr">${esc(job.ehr)}</span>` : ""}<span>#${esc(job.channelName)}</span>${
     job.mode === "dry-run" ? `<span class="dry" title="Nothing posted to the channel or Linear">dry run</span>` : ""
   }</div>
@@ -139,7 +168,7 @@ export function jobDetail(job: PromptJob, names: Map<string, string>, now = Date
     channelName: job.channelName,
     state: job.state,
     stateLabel: stateLabel(job, now),
-    tone: STATES[job.state].tone,
+    tone: toneOf(job),
     mode: job.mode,
     summary: job.understanding?.summary,
     brief: job.understanding?.brief,
@@ -182,7 +211,7 @@ export function renderBoard(jobs: PromptJob[], names: Map<string, string>, now =
       j.state !== "backlog" &&
       (!["closed", "stopped", "pr_closed"].includes(j.state) || now - Date.parse(j.updatedAt) < DONE_DAYS * 86_400_000),
   );
-  const count = (tone: Tone) => visible.filter((j) => STATES[j.state].tone === tone).length;
+  const count = (tone: Tone) => visible.filter((j) => toneOf(j) === tone).length;
   const active = visible.filter((j) => !["closed", "stopped", "pr_closed", "failed"].includes(j.state)).length;
   const columns = COLUMNS.map((col) => {
     const cards = visible

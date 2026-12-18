@@ -189,6 +189,14 @@ export interface JobRequest {
   feedbackIds?: string[];
 }
 
+/**
+ * Why a fix stopped. already_fixed: main already fixes it. duplicate: another issue or PR covers it. ai_right: the AI's
+ * answer was right or the AI wasn't involved. needs_answer: waiting on a clinical or agency ruling. other: anything else
+ * (evals failed, conflicts with another PR, a failure a prompt can't fix).
+ */
+export const STOP_KINDS = ["already_fixed", "duplicate", "ai_right", "needs_answer", "other"] as const;
+export type StopKind = (typeof STOP_KINDS)[number];
+
 export interface FixOutcome {
   /**
    * pr_opened: all green, PR open and Greptile asked. ready_no_pr: all green in a dry run, nothing pushed.
@@ -200,6 +208,10 @@ export interface FixOutcome {
   brief?: string;
   /** When it stopped: why, in one short sentence. */
   why?: string;
+  /** When it stopped: what kind of stop, so the board can sort it (see STOP_KINDS). */
+  stopKind?: StopKind;
+  /** already_fixed / duplicate: the issue and PR that fix it, and when it merged, e.g. "ENG-4330 (PR #1744, Dec 10)". */
+  fixedBy?: string;
   /** Eval proof: x of 5 → y of 5 per visit and role, Needs review / Other fields / Filled fields lines. */
   evidence: string;
   prUrl?: string;
@@ -234,6 +246,8 @@ export const FIX_SCHEMA = {
     summary: { type: "string" },
     brief: { type: "string", description: "The summary in at most 6 short lines, plain words, for the board." },
     why: { type: "string", description: "Only when it stopped: why, in one short sentence (at most 15 words)." },
+    stopKind: { type: "string", enum: [...STOP_KINDS] },
+    fixedBy: { type: "string" },
     evidence: { type: "string" },
     prUrl: { type: "string" },
     branch: { type: "string" },

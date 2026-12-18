@@ -241,6 +241,22 @@ describe("dashboard", () => {
     assert.match(html, /Copy PRs/);
   });
 
+  it("sorts a stopped fix by why it stopped; anything else stays Fix blocked", () => {
+    const stopped = (stopKind?: "already_fixed" | "duplicate" | "ai_right" | "needs_answer" | "other") =>
+      job({ state: "fix_blocked", fix: { summary: "s", evidence: "", stopKind, fixedBy: stopKind === "already_fixed" ? "ENG-1 (PR #2, Dec 10)" : undefined } });
+    assert.equal(columnOf(stopped("already_fixed")), "Already solved");
+    assert.equal(columnOf(stopped("duplicate")), "Already solved");
+    assert.equal(columnOf(stopped("ai_right")), "AI was right");
+    assert.equal(columnOf(stopped("needs_answer")), "Waiting on clinical answer");
+    assert.equal(columnOf(stopped("other")), "Fixing");
+    assert.equal(columnOf(stopped()), "Fixing");
+    assert.equal(stateLabel(stopped("already_fixed"), now), "Already fixed on main · ENG-1 (PR #2, Dec 10)");
+    const html = renderBoard([stopped("ai_right"), stopped("needs_answer")], new Map(), now);
+    assert.match(html, /data-tone="idle"/);
+    assert.match(html, /data-tone="them"/);
+    assert.doesNotMatch(html, /data-tone="you"/);
+  });
+
   it("puts each job in its column, escapes titles and hides dry-run Linear placeholders", () => {
     const html = renderBoard(
       [job({}), job({ key: "C1-2.2", state: "awaiting_approval", mode: "dry-run", linear: { identifier: "DRY-RUN-1", url: "https://linear.app/dry-run/DRY-RUN-1", action: "created" } })],

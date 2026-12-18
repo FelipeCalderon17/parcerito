@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { FeedbackItem, Understanding } from "./questions.js";
+import type { FeedbackItem, StopKind, Understanding } from "./questions.js";
 
 export type Ehr = "axxess" | "netsmart" | "kantime" | "wellsky";
 
@@ -71,7 +71,16 @@ export interface PromptJob {
   answers?: { user: string; ts: string; text: string }[];
   /** Linear's branch name for the issue. */
   branch?: string;
-  fix?: { summary: string; brief?: string; evidence: string; worktree?: string };
+  fix?: {
+    summary: string;
+    brief?: string;
+    evidence: string;
+    worktree?: string;
+    stopKind?: StopKind;
+    fixedBy?: string;
+    /** The "should already be fixed" message in the reporter's thread. */
+    toldFixedTs?: string;
+  };
   /** Why it's blocked or failed, in one short sentence, for the board's card. */
   blocked?: string;
   pr?: {

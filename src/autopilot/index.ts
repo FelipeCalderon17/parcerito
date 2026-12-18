@@ -20,7 +20,9 @@ import {
   RESULT_FILE,
   CONTEXT_FILE,
   renderQuestions,
+  STOP_KINDS,
   type Step,
+  type StopKind,
   type Understanding,
 } from "./questions.js";
 
@@ -47,6 +49,7 @@ const RETRY_WORDS = /^(retry|again|otra vez|reintentar)[.! ]*$/i;
 const SKIP_WORDS = /^(skip|fix|no questions|sin preguntas)[.! ]*$/i;
 /** States where `skip`/`fix` still starts the fix: a dry-run preview, or live questions waiting on answers. */
 const FIXABLE_LATER = ["questions_previewed", "questions_posted", "answered"];
+const MARK_WORDS = new RegExp(`^mark (${STOP_KINDS.join("|")})(?:\\s+(.+))?$`, "is");
 const STOP_WORDS = /^(stop|drop|para|cancel)[.! ]*$/i;
 const CLOSED_STATES = new Set(["completed", "canceled", "duplicate"]);
 const NOT_STARTED_STATES = new Set(["triage", "backlog", "unstarted"]);
@@ -529,6 +532,11 @@ export class Autopilot {
 
   private async handleReply(job: PromptJob, text: string, say: (message: string) => Promise<unknown>): Promise<void> {
     const answer = text.trim();
+    const mark = answer.match(MARK_WORDS);
+    if (mark) {
+      await this.markStop(job, mark[1]!.toLowerCase() as StopKind, mark[2]?.trim() || undefined, say);
+      return;
+    }
     if (RETRY_WORDS.test(answer)) {
       await this.retry(job, say);
       return;
@@ -632,6 +640,12 @@ export class Autopilot {
       this.jobs.get(`${msg.channel}-${msg.threadTs}`) ??
       this.jobs.list().find((j) => j.feedback && j.channel === msg.channel && j.rootTs === msg.threadTs);
     if (!job || msg.user === this.botUserId()) return;
+    // The reporter says an "already fixed" issue still happens: Felipe looks again.
+    if (job.fix?.toldFixedTs && Number(msg.ts) > Number(job.fix.toldFixedTs)) {
+      this.jobs.save(job, "reporter says it still happens");
+      await this.notify(`🔁 The reporter says it still happens: ${this.ref(job)}. Reply \`retry\` here to run the fix again.`, `> ${msg.text.slice(0, 3000).replace(/\n/g, "\n> ")}`);
+      return;
+    }
     // The EHR owners who answer feedback questions are team members themselves; only Felipe's replies don't count.
     const ignored = job.feedback ? this.config.ALLOWED_SLACK_USER_IDS : this.teamIds;
     if (ignored.includes(msg.user)) return;
@@ -654,7 +668,7 @@ export class Autopilot {
   }
 
   private async onFixed(job: PromptJob, fix: FixOutcome): Promise<void> {
-    job.fix = { summary: fix.summary, brief: fix.brief, evidence: fix.evidence, worktree: fix.worktree };
+    job.fix = { summary: fix.summary, brief: fix.brief, evidence: fix.evidence, worktree: fix.worktree, stopKind: fix.stopKind, fixedBy: fix.fixedBy };
     job.blocked = undefined;
     if (fix.branch) job.branch = fix.branch;
     const pr = fix.prUrl ? parsePrUrl(fix.prUrl) : undefined;
@@ -679,12 +693,43 @@ export class Autopilot {
     }
     job.state = "fix_blocked";
     job.blocked = fix.why ?? STOPPED_WHY[fix.outcome];
-    this.jobs.save(job, `fix stopped: ${fix.outcome}`);
+    this.jobs.save(job, `fix stopped: ${fix.outcome}${fix.stopKind ? ` (${fix.stopKind})` : ""}`);
+    await this.tellReporterFixed(job);
     job.noticeTs = await this.notify(
       `🛑 Fix stopped (${fix.outcome.replaceAll("_", " ")}): ${this.ref(job)}. Reply \`retry\` in this thread to run it again.`,
       `${fix.summary}${fix.evidence ? `\n\n*Evidence:*\n${fix.evidence}` : ""}${fix.worktree ? `\n\nWorktree: \`${fix.worktree}\`` : ""}`,
     );
     this.jobs.save(job);
+  }
+
+  /**
+   * Main already fixes the reported problem: says so once in the reporter's thread and asks them to reply if a new
+   * chart still shows it. Feedback jobs without a thread get nothing.
+   */
+  private async tellReporterFixed(job: PromptJob): Promise<void> {
+    const fix = job.fix;
+    if (fix?.stopKind !== "already_fixed" || fix.toldFixedTs || !job.rootTs || this.isDry(job)) return;
+    const by = fix.fixedBy ? ` by ${fix.fixedBy}` : "";
+    const res = await this.client.chat.postMessage({
+      channel: job.channel,
+      thread_ts: job.rootTs,
+      text: `This should already be fixed${by}. The charts in this report were filled before that change went out. If a newer chart still shows it, reply here and we'll take another look.`,
+    });
+    fix.toldFixedTs = res.ts;
+    this.jobs.save(job, "told the reporter it's already fixed");
+  }
+
+  /** A board command: `mark <kind> [fixed by]` sorts a stopped fix by hand (see STOP_KINDS). */
+  private async markStop(job: PromptJob, kind: StopKind, fixedBy: string | undefined, say: (message: string) => Promise<unknown>): Promise<void> {
+    if (job.state !== "fix_blocked" || !job.fix) {
+      await say(`Only a stopped fix can be marked; it's at *${job.state.replaceAll("_", " ")}*.`);
+      return;
+    }
+    job.fix.stopKind = kind;
+    if (fixedBy) job.fix.fixedBy = fixedBy;
+    this.jobs.save(job, `marked ${kind}`);
+    await this.tellReporterFixed(job);
+    await say(`Marked *${kind.replaceAll("_", " ")}*${job.fix.toldFixedTs ? ", and told the reporter" : ""}.`);
   }
 
   /** Reads Greptile's summary comment on the PR; below 5/5 it queues another round on the Mac. */
