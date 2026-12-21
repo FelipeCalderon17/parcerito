@@ -103,9 +103,9 @@ export class Autopilot {
         try {
           if (job.state.startsWith("queued_")) await this.collectResult(job);
           else if (job.state === "questions_posted") await this.remind(job);
-          else if (job.state === "answered" && !this.pausedNew && answersSettled(job, Date.now())) await this.queueFix(job, "answered");
-          // A report picked up while paused waits here until the pause ends.
-          else if (job.state === "linked" && !this.pausedNew) await this.queueStep(job, "understand");
+          else if (job.state === "answered" && !this.held(job) && answersSettled(job, Date.now())) await this.queueFix(job, "answered");
+          // A form-feedback job picked up while paused waits here until the pause ends.
+          else if (job.state === "linked" && !this.held(job)) await this.queueStep(job, "understand");
           if (job.state === "pr_open") await this.pollGreptile(job);
           if (["pr_open", "ready_for_review"].includes(job.state)) await this.pollReviews(job);
           // Every tick, not every 5 minutes: main moves often, and the repo only merges branches that are up to date.
@@ -126,9 +126,14 @@ export class Autopilot {
     return this.config.AUTOPILOT_MODE !== "off";
   }
 
-  /** Paused: PRs keep moving, nothing new starts. */
+  /** Paused: no new form-feedback (DB) work starts; Slack reports and PRs keep moving. */
   get pausedNew(): boolean {
     return this.config.AUTOPILOT_PAUSE_NEW === "on";
+  }
+
+  /** A form-feedback job waiting for the pause to end. */
+  private held(job: PromptJob): boolean {
+    return this.pausedNew && Boolean(job.feedback);
   }
 
   get dryRun(): boolean {
@@ -226,7 +231,7 @@ export class Autopilot {
       console.error(`[autopilot] ${key} failed`, error);
     }
     await this.report(job);
-    if (job.state === "linked" && !this.pausedNew) await this.queueStep(job, "understand");
+    if (job.state === "linked" && !this.held(job)) await this.queueStep(job, "understand");
     return job;
   }
 

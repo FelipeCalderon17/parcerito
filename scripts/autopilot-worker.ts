@@ -125,11 +125,15 @@ async function pass(dm: string): Promise<void> {
   for (const request of requests.filter(isCleanup)) await cleanup(dm, request);
   // PRs closest to merging go first (review and Greptile rounds, conflicts), then fixes, then new issues.
   const rank = (m: DmMessage) => ({ review: 0, greptile: 1, fix: 2 } as Record<string, number>)[(m.metadata!.event_payload as unknown as JobRequest).step] ?? 3;
-  // Paused (the file exists): only PR steps run; understand and fix requests wait in the DM.
+  // Paused (the file exists): form-feedback (DB) understand and fix requests wait in the DM; Slack reports and PR steps run.
   const paused = fs.existsSync(path.join(WORK_DIR, "paused"));
+  const fromFeedback = (m: DmMessage) => {
+    const request = m.metadata!.event_payload as unknown as JobRequest;
+    return request.key.startsWith("fb-") || Boolean(request.feedbackIds?.length);
+  };
   const steps = requests
     .filter((m) => !isCleanup(m))
-    .filter((m) => !paused || rank(m) < 2)
+    .filter((m) => !paused || rank(m) < 2 || !fromFeedback(m))
     .sort((a, b) => rank(a) - rank(b));
   if (steps.length === 0) return;
 
