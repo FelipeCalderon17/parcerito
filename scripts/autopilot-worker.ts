@@ -127,8 +127,14 @@ async function pass(dm: string): Promise<void> {
   const rank = (m: DmMessage) => ({ review: 0, greptile: 1, fix: 2 } as Record<string, number>)[(m.metadata!.event_payload as unknown as JobRequest).step] ?? 3;
   // Paused (the file exists): form-feedback (DB) understand and fix requests wait in the DM; Slack reports and PR steps run.
   const paused = fs.existsSync(path.join(WORK_DIR, "paused"));
-  // In-app jobs only: a Slack report that took over in-app feedback still runs.
-  const fromFeedback = (m: DmMessage) => (m.metadata!.event_payload as unknown as JobRequest).key.startsWith("fb-");
+  // In-app jobs only: a Slack report that took over in-app feedback still runs. Keys listed in WORK_DIR/allow (one per
+  // line) run anyway: in-app jobs Felipe wants finished during the pause.
+  const allowFile = path.join(WORK_DIR, "allow");
+  const allowed = new Set(fs.existsSync(allowFile) ? fs.readFileSync(allowFile, "utf8").split("\n").map((l) => l.trim()).filter(Boolean) : []);
+  const fromFeedback = (m: DmMessage) => {
+    const key = (m.metadata!.event_payload as unknown as JobRequest).key;
+    return key.startsWith("fb-") && !allowed.has(key);
+  };
   const steps = requests
     .filter((m) => !isCleanup(m))
     .filter((m) => !paused || rank(m) < 2 || !fromFeedback(m))
@@ -414,6 +420,13 @@ for them, even when evals take an hour: never start them in the background, and 
     : `DRY RUN: do not commit, push or open a PR, and no Linear or Slack writes. Stop once everything is green and leave
 the worktree in place for Felipe to look at.`;
 
+/** Felipe's notes for this job (felipe-notes.md in its folder): rulings or directions he added by hand. */
+function felipeNotes(dir: string): string {
+  const file = path.join(dir, "felipe-notes.md");
+  if (!fs.existsSync(file)) return "";
+  return `\nFelipe's notes for this run. They come after the answers above and win where they differ:\n${fs.readFileSync(file, "utf8")}\n`;
+}
+
 /** Runs prod-issue-debug end to end: worktree, evals red → green, tests, then (live) the PR. */
 async function fix(request: JobRequest): Promise<FixOutcome> {
   const live = request.mode === "live";
@@ -433,7 +446,7 @@ ${PROD_ONCE}
 ${await reportFor(request, dir)}
 
 ${request.context ?? ""}
-
+${felipeNotes(dir)}
 Do the skill's steps: pull the reported task, check whether main already fixes it, evals repro (must be REPRODUCED),
 the prompt fix under the layer and ratchet rules, evals check (must PASS: reported visit FIXED, no control
 REGRESSION), the relevant jest suites, biome on the changed files and \`pnpm typecheck\`. Record the eval trace.
