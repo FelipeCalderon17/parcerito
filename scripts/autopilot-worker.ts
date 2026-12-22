@@ -127,10 +127,8 @@ async function pass(dm: string): Promise<void> {
   const rank = (m: DmMessage) => ({ review: 0, greptile: 1, fix: 2 } as Record<string, number>)[(m.metadata!.event_payload as unknown as JobRequest).step] ?? 3;
   // Paused (the file exists): form-feedback (DB) understand and fix requests wait in the DM; Slack reports and PR steps run.
   const paused = fs.existsSync(path.join(WORK_DIR, "paused"));
-  const fromFeedback = (m: DmMessage) => {
-    const request = m.metadata!.event_payload as unknown as JobRequest;
-    return request.key.startsWith("fb-") || Boolean(request.feedbackIds?.length);
-  };
+  // In-app jobs only: a Slack report that took over in-app feedback still runs.
+  const fromFeedback = (m: DmMessage) => (m.metadata!.event_payload as unknown as JobRequest).key.startsWith("fb-");
   const steps = requests
     .filter((m) => !isCleanup(m))
     .filter((m) => !paused || rank(m) < 2 || !fromFeedback(m))

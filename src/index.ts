@@ -7,7 +7,7 @@ import { DailyAgenda } from "./agenda/index.js";
 import { parseDecisionsText, parseSync, readTextFiles, withoutSyncBlock } from "./agenda/sync.js";
 import { classify, type ThreadMessage } from "./agenda/ack.js";
 import { Orchestrator } from "./agent.js";
-import { startDashboard } from "./autopilot/dashboard.js";
+import { setPausedInApp, startDashboard } from "./autopilot/dashboard.js";
 import { Autopilot } from "./autopilot/index.js";
 import { autopilotSince, parsePermalink } from "./autopilot/jobs.js";
 import { saveAttachments, slackFiles, type SlackFile } from "./attachments.js";
@@ -357,6 +357,7 @@ autopilot.start();
 // Reports that arrived while the bot was restarting, or were still in their quiet window when it stopped.
 void acknowledger.catchUp().catch((error) => console.error("[ack] catch-up failed", error));
 if (config.DASHBOARD_TOKEN) {
+  setPausedInApp(config.AUTOPILOT_PAUSE_NEW === "on");
   const names = new Map<string, string>();
   startDashboard({
     port: config.PORT,

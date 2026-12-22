@@ -131,9 +131,9 @@ export class Autopilot {
     return this.config.AUTOPILOT_PAUSE_NEW === "on";
   }
 
-  /** A form-feedback job waiting for the pause to end. */
+  /** An in-app (form review feedback) job waiting for the pause to end. A Slack job that took over feedback isn't one. */
   private held(job: PromptJob): boolean {
-    return this.pausedNew && Boolean(job.feedback);
+    return this.pausedNew && job.key.startsWith("fb-");
   }
 
   get dryRun(): boolean {

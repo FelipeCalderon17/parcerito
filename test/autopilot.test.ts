@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it, test } from "node:test";
 import { answersSettled, approvalState, deployVerdict, fixContext, mergeStep, type MergeData, inParallel, parseDeployMessages, latestGreptileVerdict, parsePrUrl, stepQueuedAt, linearIdFromBranch, pendingReviewFeedback, pickIssue, reminderDue, reporterOf } from "../src/autopilot/index.js";
-import { ago, columnOf, renderBoard, stateLabel } from "../src/autopilot/dashboard.js";
+import { ago, columnOf, renderBoard, setPausedInApp, stateLabel } from "../src/autopilot/dashboard.js";
 import { FYI_BY_EHR, greptileScore, renderQuestions } from "../src/autopilot/questions.js";
 import { autopilotSince, ehrFromChannel, JobStore, parsePermalink, type PromptJob } from "../src/autopilot/jobs.js";
 
@@ -290,6 +290,10 @@ describe("board state label", () => {
     assert.equal(stateLabel({ ...base, state: "queued_fix" }, now), "Fixing · in line for your Mac");
     assert.equal(stateLabel({ ...base, state: "queued_fix", startedAt: "2026-12-15T11:35:00Z" }, now), "Fixing · running 25m on your Mac");
     assert.equal(stateLabel({ ...base, state: "pr_open" }, now), "PR open");
+    setPausedInApp(true);
+    assert.equal(stateLabel({ ...base, key: "fb-form-field", state: "queued_fix" }, now), "Fixing · paused (in-app feedback)");
+    assert.equal(stateLabel({ ...base, state: "queued_fix" }, now), "Fixing · in line for your Mac");
+    setPausedInApp(false);
   });
 });
 

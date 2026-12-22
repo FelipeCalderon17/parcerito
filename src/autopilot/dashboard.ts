@@ -96,6 +96,12 @@ export function ago(iso: string, now: number): string {
   return hours < 48 ? `${hours}h ago` : `${Math.round(hours / 24)}d ago`;
 }
 
+/** AUTOPILOT_PAUSE_NEW: in-app (form review feedback) jobs wait; set once at startup, since the pause needs a redeploy. */
+let pausedInApp = false;
+export function setPausedInApp(paused: boolean): void {
+  pausedInApp = paused;
+}
+
 /** A queued step says whether the Mac is on it yet, and for how long. */
 export function stateLabel(job: PromptJob, now: number): string {
   if (job.state === "ready_for_review" && job.pr?.needsReapproval) return "5/5 · needs approving again";
@@ -103,6 +109,8 @@ export function stateLabel(job: PromptJob, now: number): string {
   if (stop) return job.fix?.fixedBy ? `${stop.label} · ${job.fix.fixedBy}` : stop.label;
   const base = STATES[job.state].label;
   if (!job.state.startsWith("queued_")) return base;
+  // The Mac skips in-app jobs while paused, so one in line isn't moving.
+  if (pausedInApp && !job.startedAt && job.key.startsWith("fb-")) return `${base} · paused (in-app feedback)`;
   return job.startedAt ? `${base} · running ${ago(job.startedAt, now).replace(" ago", "")} on your Mac` : `${base} · in line for your Mac`;
 }
 
