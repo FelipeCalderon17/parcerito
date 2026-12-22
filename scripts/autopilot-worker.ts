@@ -269,6 +269,7 @@ async function understand(request: JobRequest): Promise<Understanding> {
 This is an unattended run for parcerito's prompt-issue autopilot: nobody answers follow-up questions while it runs.
 Read-only: no code changes, commits, pushes, PRs, Linear writes or Slack posts. Prod reads through the skill's
 read-only scripts are fine. Put any files you write under ${dir}.
+${FORMER_CUSTOMERS}
 ${PROD_ONCE}
 
 ${thread}
@@ -352,7 +353,10 @@ async function pollFeedback(dm: string): Promise<void> {
     from field_feedback f
     join form_field ff on ff.id = f.form_field_id join form fo on fo.id = ff.form_id join field fi on fi.id = ff.field_id
     join task t on t.id = f.task_id left join patient p on p.id = t.patient_id
+    left join organization o on o.id = p.owner_organization_id
     where f.source = 'form_review' and fo.source in ('axxess', 'netsmart', 'kantime')
+      -- Former customers (Astra Health West): their feedback doesn't start jobs.
+      and coalesce(o.name, '') not ilike '%astra%'
       and f.created_at > '${new Date(since).toISOString()}'::timestamptz) x`;
   const stdout = await prodQuery(sql, 30 * 60_000);
   const items = JSON.parse(stdout.trim() || "[]") as FeedbackItem[];
@@ -393,6 +397,11 @@ its output going to a file, then wait in the foreground with Bash calls like
 until it's done. Never stop or report "not finished" or blocked just because prod is busy; you have up to 3 hours. If a query fails, read the error before retrying,
 and never retry in a loop more than 3 times. Don't name shell variables HOME, PATH or USER.`;
 
+const FORMER_CUSTOMERS = `Astra Health (Astra Health West) is no longer a Lime customer. Don't do Astra-only work: no
+Astra org prompts, Astra defaults or seeds, and no questions for Kim or Astra. Feedback or charts from Astra count only
+as evidence for a change that helps Axxess for every agency. If the issue only matters to Astra, stop: no fix, say
+why in one line.`;
+
 const SHIP_RULES = (live: boolean) =>
   live
     ? `Felipe authorized this autopilot run to commit, push and open the PR. That overrides the "never commit / push /
@@ -414,6 +423,7 @@ async function fix(request: JobRequest): Promise<FixOutcome> {
 
 Unattended run for parcerito's prompt-issue autopilot: nobody answers follow-up questions while it runs, and the
 clinical questions round already happened (below), so don't hold questions for a new round.
+${FORMER_CUSTOMERS}
 ${SHIP_RULES(live)}
 
 Branch: ${request.branch ?? "use the Linear issue's branch name (gitBranchName); never autopilot/<slug>"}. Make the worktree
