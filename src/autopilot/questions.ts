@@ -12,6 +12,8 @@ export interface Understanding {
   questions: Question[];
   /** The form fields the issue is about (form.key + field.key), so field feedback on them joins this job. */
   fields?: { formKey: string; fieldKey: string }[];
+  /** Set when the issue isn't real on prod or main already fixes it: no fix runs. */
+  stop?: { kind: StopKind; why: string; fixedBy?: string };
 }
 
 export interface Question {
@@ -113,6 +115,17 @@ export const UNDERSTANDING_SCHEMA = {
     topic: { type: "string", description: 'Short topic, e.g. "A1255 Transportation answers"' },
     summary: { type: "string", description: "What is asked, what Lime does today, what needs to be done. Short." },
     brief: { type: "string", description: "The summary in at most 6 short lines, plain words, for the board." },
+    stop: {
+      type: "object",
+      additionalProperties: false,
+      required: ["kind", "why"],
+      description: "Only when the issue isn't real on prod, or main or another PR already fixes it.",
+      properties: {
+        kind: { type: "string", enum: ["already_fixed", "duplicate", "ai_right", "other"] },
+        why: { type: "string", description: "One short sentence, at most 15 words." },
+        fixedBy: { type: "string", description: 'already_fixed / duplicate: e.g. "ENG-4330 (PR #1744, merged Dec 10)"' },
+      },
+    },
     questions: {
       type: "array",
       maxItems: MAX_QUESTIONS,

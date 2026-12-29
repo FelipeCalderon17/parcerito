@@ -289,7 +289,10 @@ When you're done, return:
 - brief: the summary in at most 6 short lines, plain words, for the board.
 - fields: the form fields the issue is about, as form.key and field.key from prod (for example axxess_soc_rn and
   lime.primary_caregiver_...). Empty when it isn't about specific fields.
-- questions: always an empty list.`;
+- questions: always an empty list.
+- stop: only when step 4 ends without a real issue. kind ai_right (the AI was right, or the value was never the
+  AI's), already_fixed or duplicate (with fixedBy, e.g. "ENG-4330 (PR #1744, merged Dec 10)"), or other; why in one
+  short sentence. Leave it out when the issue is real.`;
 
   const result = await runAgent<Understanding>(request, prompt, UNDERSTANDING_SCHEMA);
   return { ...result, questions: [] };

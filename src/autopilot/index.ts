@@ -48,6 +48,8 @@ const LIVE_WORDS = /^(live|go live|en vivo)[.! ]*$/i;
 const RETRY_WORDS = /^(retry|again|otra vez|reintentar)[.! ]*$/i;
 const SKIP_WORDS = /^(skip|fix|no questions|sin preguntas)[.! ]*$/i;
 /** States where `skip`/`fix` still starts the fix: a dry-run preview, or live questions waiting on answers. */
+/** A PR that's open and still the autopilot's to move: it holds one of the AUTOPILOT_MAX_OPEN_PRS slots. */
+const OPEN_PR_STATES = ["pr_open", "queued_greptile", "greptile_blocked", "queued_review", "review_blocked", "ready_for_review"];
 const FIXABLE_LATER = ["questions_previewed", "questions_posted", "answered"];
 const MARK_WORDS = new RegExp(`^mark (${STOP_KINDS.join("|")})(?:\\s+(.+))?$`, "is");
 const STOP_WORDS = /^(stop|drop|para|cancel)[.! ]*$/i;
@@ -106,6 +108,7 @@ export class Autopilot {
           else if (job.state === "answered" && !this.held(job) && answersSettled(job, Date.now())) await this.queueFix(job, "answered");
           // A form-feedback job picked up while paused waits here until the pause ends.
           else if (job.state === "linked" && !this.held(job)) await this.queueStep(job, "understand");
+          else if (job.state === "ready_to_fix" && job.waitingForPrSlot && this.freePrSlots() > 0) await this.queueFix(job, "a PR slot freed up");
           if (job.state === "pr_open") await this.pollGreptile(job);
           if (["pr_open", "ready_for_review"].includes(job.state)) await this.pollReviews(job);
           // Every tick, not every 5 minutes: main moves often, and the repo only merges branches that are up to date.
@@ -439,8 +442,20 @@ export class Autopilot {
   }
 
   /** Starts the fix: everything the worker needs to know about the issue goes in the request's context. */
+  private freePrSlots(): number {
+    return freePrSlots(this.jobs.list(), this.config.AUTOPILOT_MAX_OPEN_PRS);
+  }
+
   private async queueFix(job: PromptJob, why: string): Promise<void> {
     job.state = "ready_to_fix";
+    if (this.freePrSlots() <= 0) {
+      if (!job.waitingForPrSlot) {
+        job.waitingForPrSlot = true;
+        this.jobs.save(job, `waiting for a PR slot (${this.config.AUTOPILOT_MAX_OPEN_PRS} open or fixing; ${why})`);
+      }
+      return;
+    }
+    job.waitingForPrSlot = undefined;
     this.jobs.save(job, `ready to fix (${why})`);
     await this.ensureRealIssue(job);
     const linear = this.realLinear(job);
@@ -490,6 +505,18 @@ export class Autopilot {
   private async onUnderstood(job: PromptJob, u: Understanding): Promise<void> {
     job.understanding = u;
     this.absorbFeedback(job);
+    if (u.stop) {
+      await this.onFixed(job, {
+        outcome: "not_reproduced",
+        summary: u.summary,
+        brief: u.brief,
+        why: u.stop.why,
+        stopKind: u.stop.kind,
+        fixedBy: u.stop.fixedBy,
+        evidence: "",
+      });
+      return;
+    }
     if (u.questions.length === 0) {
       await this.notify(`🧠 Settled from evidence, starting the fix: ${this.ref(job)}`, u.summary);
       await this.queueFix(job, "settled from evidence");
@@ -1396,6 +1423,11 @@ export function fixContext(job: PromptJob): string {
     "Reporter's answers:",
     answers,
   ].join("\n");
+}
+
+/** Open autopilot PRs plus fixes queued or running, against the cap (AUTOPILOT_MAX_OPEN_PRS). */
+export function freePrSlots(jobs: PromptJob[], max: number): number {
+  return max - jobs.filter((j) => j.state === "queued_fix" || (j.pr && OPEN_PR_STATES.includes(j.state))).length;
 }
 
 /** `https://github.com/getlimeai/backend/pull/1797` → repo + number. */

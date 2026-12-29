@@ -83,6 +83,8 @@ export interface PromptJob {
   };
   /** Why it's blocked or failed, in one short sentence, for the board's card. */
   blocked?: string;
+  /** Ready to fix, but the open-PR cap is full: the fix starts when a PR merges or closes. */
+  waitingForPrSlot?: boolean;
   pr?: {
     url: string;
     number: number;

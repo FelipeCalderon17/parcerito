@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it, test } from "node:test";
-import { answersSettled, approvalState, deployVerdict, fixContext, mergeStep, type MergeData, inParallel, parseDeployMessages, latestGreptileVerdict, parsePrUrl, stepQueuedAt, linearIdFromBranch, pendingReviewFeedback, pickIssue, reminderDue, reporterOf } from "../src/autopilot/index.js";
+import { answersSettled, freePrSlots, approvalState, deployVerdict, fixContext, mergeStep, type MergeData, inParallel, parseDeployMessages, latestGreptileVerdict, parsePrUrl, stepQueuedAt, linearIdFromBranch, pendingReviewFeedback, pickIssue, reminderDue, reporterOf } from "../src/autopilot/index.js";
 import { ago, columnOf, renderBoard, setPausedInApp, stateLabel } from "../src/autopilot/dashboard.js";
 import { FYI_BY_EHR, greptileScore, renderQuestions } from "../src/autopilot/questions.js";
 import { autopilotSince, ehrFromChannel, JobStore, parsePermalink, type PromptJob } from "../src/autopilot/jobs.js";
@@ -378,4 +378,21 @@ describe("mergeStep", () => {
     const reviews = { nodes: [{ author: person("felipe"), state: "APPROVED", body: "", submittedAt: "2026-12-17T10:00:00Z" }] };
     assert.deepEqual(mergeStep(base({ reviews }), "felipe"), { kind: "wait", why: "not_approved" });
   });
+});
+
+test("PR cap: open PRs and running fixes take slots; merged, blocked fixes and stops don't", () => {
+  const pr = { url: "u", repo: "getlimeai/backend", number: 1 };
+  const job = (state: string, withPr = false) => ({ key: state, state, ...(withPr ? { pr } : {}) }) as unknown as PromptJob;
+  const jobs = [
+    job("pr_open", true),
+    job("ready_for_review", true),
+    job("review_blocked", true),
+    job("queued_fix"),
+    job("merged", true),
+    job("fix_blocked"),
+    job("stopped"),
+    job("ready_to_fix"),
+  ];
+  assert.equal(freePrSlots(jobs, 6), 2);
+  assert.equal(freePrSlots([...jobs, job("queued_greptile", true), job("greptile_blocked", true)], 6), 0);
 });

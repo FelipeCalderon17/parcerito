@@ -63,6 +63,9 @@ const schema = z.object({
   AUTOPILOT_MODE: z.enum(["off", "dry-run", "live"]).default("off"),
   // "on": no new form-feedback (DB) work starts; Slack reports and PRs (review, Greptile, merge) keep going.
   AUTOPILOT_PAUSE_NEW: z.enum(["on", "off"]).default("off"),
+  // Most autopilot PRs open at once (fixes running count too); more wait their turn, so PRs don't conflict and need
+  // approving again.
+  AUTOPILOT_MAX_OPEN_PRS: z.coerce.number().int().positive().default(6),
   // Channel names (no #) the autopilot ignores, e.g. internal team channels.
   AUTOPILOT_EXCLUDE_CHANNELS: list,
   // Job keys (<channel id>-<thread ts>) to send live at startup while the rest stays in dry-run.

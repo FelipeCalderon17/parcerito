@@ -108,6 +108,7 @@ export function stateLabel(job: PromptJob, now: number): string {
   const stop = stopped(job);
   if (stop) return job.fix?.fixedBy ? `${stop.label} · ${job.fix.fixedBy}` : stop.label;
   const base = STATES[job.state].label;
+  if (job.state === "ready_to_fix" && job.waitingForPrSlot) return "Waiting for a free PR slot";
   if (!job.state.startsWith("queued_")) return base;
   // The Mac skips in-app jobs while paused, so one in line isn't moving.
   if (pausedInApp && !job.startedAt && job.key.startsWith("fb-")) return `${base} · paused (in-app feedback)`;
