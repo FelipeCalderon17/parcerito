@@ -490,8 +490,8 @@ export class Autopilot {
     job.understanding = u;
     this.absorbFeedback(job);
     if (u.questions.length === 0) {
-      await this.notify(`🧠 No questions needed, starting the fix: ${this.ref(job)}`, u.summary);
-      await this.queueFix(job, "no questions");
+      await this.notify(`🧠 Settled from evidence, starting the fix: ${this.ref(job)}`, u.summary);
+      await this.queueFix(job, "settled from evidence");
       return;
     }
     const draft = renderQuestions(u, { reporterId: job.reporterId, ehr: job.ehr, feedback: job.feedback?.items });
@@ -1372,7 +1372,7 @@ export function fixContext(job: PromptJob): string {
     ? job.answers.map((a) => `<@${a.user}>: ${a.text}`).join("\n")
     : job.questionsText
       ? "(no answers)"
-      : "(no questions were asked: use the suggested options from understand-issue as the working assumptions and say so in the PR)";
+      : "(no questions were asked: work from the decisions understand-issue settled from evidence, in evidence.md)";
   return [
     "What understand-issue found:",
     job.understanding?.summary ?? "(not available)",

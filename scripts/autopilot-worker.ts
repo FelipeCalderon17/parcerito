@@ -280,22 +280,19 @@ ${PROD_ONCE}
 
 ${thread}
 
+${EVIDENCE_RULES(dir)}
+
 When you're done, return:
-- topic: a short topic for the question message's opening line ("on the <topic>:").
-- summary: what is asked, what Lime does today and what needs to be done, in a few short sentences for Felipe.
+- topic: a short topic for the issue, e.g. "A1255 Transportation answers".
+- summary: what is asked, what Lime does today, what needs to be done and the decisions with their evidence, in a few
+  short sentences for Felipe.
 - brief: the summary in at most 6 short lines, plain words, for the board.
 - fields: the form fields the issue is about, as form.key and field.key from prod (for example axxess_soc_rn and
   lime.primary_caregiver_...). Empty when it isn't about specific fields.
-- questions: only what must be answered before a fix, at most 5. ${
-    request.feedbackIds?.length
-      ? "They go to Lime's clinical owners for this EHR (Megan for Axxess, Abi and Collins for Netsmart, Midge for Kantime) in #clinican-team-and-product-feedback."
-      : "They go to the person who reported it in the thread (a coder or clinician at the agency), not to Megan or Kim."
-  } Each one has its context and the question in one
-  paragraph, 2 to 4 options, and exactly one option marked suggested with its reason. Plain words, no ticket numbers,
-  no patient names or other PHI. Don't ask what the transcript, the chart, the OASIS manual or an existing ruling
-  already answers. Return an empty list when nothing needs asking.`;
+- questions: always an empty list. There is no questions round any more.`;
 
-  return runAgent<Understanding>(request, prompt, UNDERSTANDING_SCHEMA);
+  const result = await runAgent<Understanding>(request, prompt, UNDERSTANDING_SCHEMA);
+  return { ...result, questions: [] };
 }
 
 /** What the agent reads as the report: the form review feedback (from prod) and/or the Slack thread. */
@@ -408,6 +405,27 @@ Astra org prompts, Astra defaults or seeds, and no questions for Kim or Astra. F
 as evidence for a change that helps Axxess for every agency. If the issue only matters to Astra, stop: no fix, say
 why in one line.`;
 
+/**
+ * No questions round: open points are settled from evidence, and the evidence goes in evidence.md in the job folder
+ * so the fix step works from the same decisions. The person who approves the PR is the check on them.
+ */
+const EVIDENCE_RULES = (dir: string) => `There is no questions round: nobody is asked anything before the fix. Settle every open
+point yourself from evidence, in this order, and skip the skill's step 6 messages:
+1. Reviewed charts with similar cases. In prod (read-only), find 20 to 50 recent charts on the same form and field (or
+   the same kind of problem) that a clinician or reviewer already finished: answers changed by a clinician after the
+   AI, answers pushed to the EHR, signed or exported charts. Compare the AI's value with the final value. The gap is
+   where the finals differ from the AI, and the pattern the finals follow is the rule they use. Count it ("final
+   answer was X in 37 of 41 reviewed charts"), split by agency when agencies differ.
+2. What reviewers wrote: field_feedback messages and review rejection reasons for these fields, across agencies.
+3. Rulings we already have: agency preference docs, earlier Linear tickets and their comments, memory.
+4. Public sources: search the web for the CMS OASIS-E2 manual, CMS OASIS Q&As and the EHR's own docs, and cite the
+   URL. Search only with general clinical words: never patient details, agency names or chart text.
+For each open point write the decision, the evidence with counts and sources, and a confidence (high, medium, low).
+When evidence is thin or conflicts, pick the narrowest safe behavior (leave the field blank and warn the clinician
+rather than add a default; change one agency or form rather than all) and mark it "check in review". When the
+reviewed finals mostly match the AI, say so: the AI is probably right. Save all of it as ${dir}/evidence.md (counts,
+ids and rules only, no patient names or chart text).`;
+
 const SHIP_RULES = (live: boolean) =>
   live
     ? `Felipe authorized this autopilot run to commit, push and open the PR. That overrides the "never commit / push /
@@ -422,9 +440,13 @@ the worktree in place for Felipe to look at.`;
 
 /** Felipe's notes for this job (felipe-notes.md in its folder): rulings or directions he added by hand. */
 function felipeNotes(dir: string): string {
+  const evidence = path.join(dir, "evidence.md");
+  const decided = fs.existsSync(evidence)
+    ? `\nThe decisions understand-issue settled from evidence (${evidence}):\n${fs.readFileSync(evidence, "utf8").slice(0, 15_000)}\n`
+    : "";
   const file = path.join(dir, "felipe-notes.md");
-  if (!fs.existsSync(file)) return "";
-  return `\nFelipe's notes for this run. They come after the answers above and win where they differ:\n${fs.readFileSync(file, "utf8")}\n`;
+  if (!fs.existsSync(file)) return decided;
+  return `${decided}\nFelipe's notes for this run. They come after the answers above and win where they differ:\n${fs.readFileSync(file, "utf8")}\n`;
 }
 
 /** Runs prod-issue-debug end to end: worktree, evals red → green, tests, then (live) the PR. */
@@ -434,8 +456,9 @@ async function fix(request: JobRequest): Promise<FixOutcome> {
   fs.mkdirSync(dir, { recursive: true });
   const prompt = `/prod-issue-debug ${request.linear ?? "(no Linear issue yet; work from the Slack thread)"}
 
-Unattended run for parcerito's prompt-issue autopilot: nobody answers follow-up questions while it runs, and the
-clinical questions round already happened (below), so don't hold questions for a new round.
+Unattended run for parcerito's prompt-issue autopilot: nobody answers follow-up questions while it runs, and there
+is no questions round. Work from the decisions in evidence.md (below) and any answers below. Where a decision is
+marked "check in review", ship the narrow version and list it under "Assumptions to check" in the PR body.
 ${FORMER_CUSTOMERS}
 ${SHIP_RULES(live)}
 
@@ -451,8 +474,8 @@ Do the skill's steps: pull the reported task, check whether main already fixes i
 the prompt fix under the layer and ratchet rules, evals check (must PASS: reported visit FIXED, no control
 REGRESSION), the relevant jest suites, biome on the changed files and \`pnpm typecheck\`. Record the eval trace.
 Stop and report instead of guessing when: repro is NOT REPRODUCED (outcome not_reproduced), check still fails after
-two prompt attempts (check_failed), or the answers are unclear, contradict each other, or a default would need a
-ruling nobody gave (blocked).
+two prompt attempts (check_failed), or the evidence contradicts itself and no narrow, safe version exists (blocked).
+A missing ruling alone is not a reason to stop: settle it from evidence as described in evidence.md.
 
 Return:
 - outcome: pr_opened (live, PR open, Greptile asked) | ready_no_pr (dry run, all green) | not_reproduced | check_failed | blocked

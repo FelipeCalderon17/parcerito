@@ -138,7 +138,7 @@ test("fixContext: answers when there are some, suggested options when Felipe ski
   assert.doesNotMatch(answered, /Suggested answers/);
   const skipped = fixContext({ understanding } as PromptJob);
   assert.match(skipped, /Who is the caregiver\? → Staff/);
-  assert.match(skipped, /working assumptions/);
+  assert.match(skipped, /settled from evidence/);
 });
 
 test("parsePrUrl and the Greptile verdict: newest summary comment after the request, with its score", () => {
