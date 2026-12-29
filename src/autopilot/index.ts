@@ -302,8 +302,9 @@ export class Autopilot {
     } else if (job.state === "fix_blocked" || job.state === "fix_previewed" || job.state === "ready_to_fix" || (job.state === "queued_fix" && !job.startedAt)) {
       await say(`🛠️ Live: ${linear}. Running the fix again; it waits for a free prod connection on your Mac.`);
       await this.queueFix(job, "sent live by Felipe");
-    } else if (job.state === "awaiting_approval") {
-      await say(`🛠️ Live: ${linear}. Reply \`ok\` here and I'll post the questions in the thread.`);
+    } else if (job.state === "awaiting_approval" || job.state === "failed") {
+      await say(`🛠️ Live: ${linear}. No questions round now: running understand-issue again from evidence, then the fix.`);
+      await this.reunderstand(job);
     } else {
       await say(`🛠️ Live: ${linear}. It's at *${job.state.replaceAll("_", " ")}*; next steps run for real.`);
     }
@@ -601,9 +602,9 @@ export class Autopilot {
   private async retry(job: PromptJob, say: (message: string) => Promise<unknown>): Promise<void> {
     job.error = undefined;
     job.blocked = undefined;
-    if (job.state === "failed" && !job.understanding) {
-      await say("Running understand-issue again 🔁");
-      await this.queueStep(job, "understand");
+    if (job.state === "failed" || job.state === "awaiting_approval") {
+      await say("Running understand-issue again, settling open points from evidence 🔁");
+      await this.reunderstand(job);
     } else if (job.state === "fix_blocked" || job.state === "fix_previewed" || job.state === "ready_to_fix" || (job.state === "queued_fix" && !job.startedAt)) {
       await say("Running the fix again 🔁");
       await this.queueFix(job, "retried by Felipe");
@@ -620,6 +621,15 @@ export class Autopilot {
     } else {
       await say(`Nothing to retry: it's at *${job.state.replaceAll("_", " ")}*.`);
     }
+  }
+
+  /** Drops the old understanding and its question draft (questions are no longer asked) and runs understand again. */
+  private async reunderstand(job: PromptJob): Promise<void> {
+    job.understanding = undefined;
+    job.questionsText = undefined;
+    job.approvalTs = undefined;
+    this.jobs.save(job, "understand again from evidence");
+    await this.queueStep(job, "understand");
   }
 
   private async postQuestions(job: PromptJob, text: string, edited: boolean): Promise<void> {
