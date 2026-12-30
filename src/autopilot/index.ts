@@ -423,6 +423,10 @@ export class Autopilot {
    * folder and the worktree's eval cases. Fire and forget: nothing waits on its result.
    */
   private async queueCleanup(job: PromptJob): Promise<void> {
+    // A step request still waiting in the DM would run later anyway (e.g. after a pause): ❌ tells the worker to skip it.
+    if (job.requestTs) {
+      await this.client.reactions.add({ channel: await this.dm(), timestamp: job.requestTs, name: "x" }).catch(() => {});
+    }
     const request: JobRequest = {
       key: job.key,
       step: "cleanup",
