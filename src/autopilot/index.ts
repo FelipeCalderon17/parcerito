@@ -629,7 +629,7 @@ export class Autopilot {
   private async retry(job: PromptJob, say: (message: string) => Promise<unknown>): Promise<void> {
     job.error = undefined;
     job.blocked = undefined;
-    if (job.state === "failed" || job.state === "awaiting_approval") {
+    if (job.state === "failed" || job.state === "awaiting_approval" || job.state === "questions_posted") {
       await say("Running understand-issue again, settling open points from evidence 🔁");
       await this.reunderstand(job);
     } else if (job.state === "fix_blocked" || job.state === "fix_previewed" || job.state === "ready_to_fix" || (job.state === "queued_fix" && !job.startedAt)) {
